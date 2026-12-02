@@ -23,7 +23,7 @@ Usage: ./gm.py [--date YYYY-MM-DD] [--refresh] <command>
   --test                        offline self-test
 Every command validates the live league first and prints REFUSING on any mismatch.
 """
-import argparse, concurrent.futures, contextlib, datetime, functools, glob, io, itertools, json, math, os, random, re, statistics, sys, tempfile, time, urllib.request
+import argparse, concurrent.futures, contextlib, copy, datetime, functools, glob, io, itertools, json, math, os, random, re, statistics, sys, tempfile, time, urllib.request
 import draft
 import rebuild_board as rb
 
@@ -195,10 +195,62 @@ def tip_text(day, team):
 GAME_FINAL = datetime.timedelta(hours=3)  # a game runs about 2 1/4 h; week_over uses the same margin
 
 
+def game_states(sched, days):
+    """Verified ESPN states, cached for 30 seconds until every scheduled game that date is final."""
+    def one(day):
+        path = os.path.join(CACHE, f"game-states-{day}.json")
+        want = {(g['away']['team'], g['home']['team']) for g in sched or [] if g['date'] == day.isoformat()}
+        rows = []
+        try:
+            if os.path.exists(path):
+                with open(path) as f:
+                    rows = json.load(f)
+            done = {(aw, home) for aw, home, state in rows if state == 'FINAL'} >= want
+            if not done and (not os.path.exists(path) or time.time() - os.path.getmtime(path) >= 30):
+                data = fetch(ESPN.format(day))
+                rows = []
+                for event, (aw, home, _) in zip(data.get('events') or [], espn_tips(data)):
+                    kind = (event.get('status') or event['competitions'][0].get('status') or {}).get('type') or {}
+                    state = ('FINAL' if kind.get('completed') is True else
+                             'LIVE' if kind.get('state') == 'in' else
+                             'SCHEDULED' if kind.get('state') == 'pre' else 'UNKNOWN')
+                    rows.append([aw, home, state])
+                with open(path + '.tmp', 'w') as f:
+                    json.dump(rows, f)
+                os.replace(path + '.tmp', path)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            return day, {}, str(e)
+        return day, {team: state for aw, home, state in rows if (aw, home) in want for team in (aw, home)}, ''
+    os.makedirs(CACHE, exist_ok=True)
+    result, errors = {}, []
+    with concurrent.futures.ThreadPoolExecutor(7) as ex:
+        for day, states, error in ex.map(one, days):
+            result.update({(day, team): state for team, state in states.items()})
+            if error:
+                errors.append(f'{day}: {error}')
+    if errors:
+        print('NOTE: game state unavailable; affected scores remain UNKNOWN: ' + '; '.join(errors))
+    return result
+
+
 def final(day, team):
-    """Whether team's game on day is probably final: it tipped GAME_FINAL ago (False without a tip time or clock)."""
+    """Verified final when live states are loaded; elapsed-time estimate only for legacy offline replays."""
+    if 'states' in CLOCK:
+        return CLOCK['states'].get((day, team)) == 'FINAL'
     t = CLOCK["tips"].get((day, team))
     return bool(t and CLOCK["now"] and t + GAME_FINAL <= CLOCK["now"])
+
+
+def score_gate(day, team):
+    """A live or unknown score has no actionable lock verdict."""
+    if 'states' not in CLOCK or CLOCK['now'] is None:
+        return ''  # offline replay, not an assertion about a live game
+    state = CLOCK['states'].get((day, team), 'UNKNOWN')
+    return '' if state == 'FINAL' else f'{state} score; no lock verdict until the game is verified final'
+
+
+def completed_or_replay(d, day, team):
+    return final(day, team) if 'states' in CLOCK else day < d['today'] or final(day, team)
 
 
 def tipped(day, team):
@@ -343,8 +395,11 @@ def load(a):
     if a.cmd not in ("standings", "changes", "review"):  # the commands that price play chances (review: as healthy)
         injury_report(int(d["league"]["season"]), pool)
     if a.cmd in ("week", "lock", "fa", "matchup") and sched:  # deadlines and feeds need tip times
+        CLOCK.pop('states', None)
         CLOCK.update(now=None if a.date else datetime.datetime.utcnow(),
                      tips=tip_times(sched, days))  # past tips also establish pending-score eligibility
+        if not a.date:
+            CLOCK['states'] = game_states(sched, [day for day in days if day <= today])
     if not a.date and week == d["state"]["week"] and a.cmd != "review" and not getattr(a, "no_write", False):
         path = os.path.join(STATE, f"lineups-{d['league']['season']}-w{week}.json")
         d["lineup_since"], d["lineup_runs"] = observe_lineups(d["rosters"], datetime.datetime.utcnow(), path)
@@ -605,14 +660,13 @@ def keep_slots(base, sleeper, fixed, pos):
 
 
 def rotation(slots, base, bench, games, days, pos, fpg, blocked=(), gone=(), floor=None):
-    """Day by day, put each bench player who plays (best first) into the idle-starter slot where his game
-    adds the most expected locked score for the week. Locked (blocked) slots take no feeds, and a bench player
+    """Day by day, match bench players to idle slots by maximum total marginal weekly value. Locked (blocked) slots take no feeds, and a bench player
     whose game has tipped ((pid, day) in gone) can't be moved in.
 
     base: {slot_index: pid}; bench: pids; games: {pid: {date: play chance}} (play_map); floor: {slot_index: a standing
     score the slot keeps unless its rolls beat it}. Returns {day: {slot_index: pid}}.
     """
-    # ponytail: greedy by marginal gain, not a joint optimum; benching a playing starter is left to judgment.
+    # Optimize each day's matching. Future days and adaptive cross-slot choices are still approximate.
     plan = {day: {} for day in days}
 
     def value(i):
@@ -620,20 +674,34 @@ def rotation(slots, base, bench, games, days, pos, fpg, blocked=(), gone=(), flo
                    stop_value(slot_days(days, base.get(i), {day: plan[day][i] for day in days if i in plan[day]}, games, fpg)))
 
     for day in days:
-        for p in sorted((p for p in bench if day in games.get(p, ()) and (p, day) not in gone), key=lambda p: -fpg.get(p, 0)):
-            best, best_gain = None, 1e-9
+        candidates = [p for p in bench if plays(p, day, games, fpg) and (p, day) not in gone]
+        gains = {}
+        for p in candidates:
             for i in range(len(slots)):
-                if (i in blocked or i in plan[day] or plays(base.get(i), day, games, fpg)
+                if (i in blocked or plays(base.get(i), day, games, fpg)
                         or not draft.SLOT_ELIGIBLE[slots[i]] & set(pos[p])):
                     continue
                 before = value(i)
                 plan[day][i] = p
-                gain = value(i) - before
+                gains[p, i] = value(i) - before
                 del plan[day][i]
-                if gain > best_gain:
-                    best, best_gain = i, gain
-            if best is not None:
-                plan[day][best] = p
+
+        @functools.lru_cache(None)
+        def match(k, used):
+            if k == len(candidates):
+                return 0.0, ()
+            p = candidates[k]
+            best = match(k + 1, used)
+            for i in range(len(slots)):
+                gain = gains.get((p, i), 0.0)
+                if gain <= 1e-9 or used & (1 << i):
+                    continue
+                tail, moves = match(k + 1, used | (1 << i))
+                if gain + tail > best[0] + 1e-9:
+                    best = gain + tail, ((i, p),) + moves
+            return best
+
+        plan[day].update(match(0, 0)[1])
         # Seat the rest in any idle slot they fit, even at no gain to that slot alone: a bench score can be locked
         # against a cheaper slot it reaches (joint_locks), so an extra roll is never worthless (issue #26).
         rest = [p for p in bench if plays(p, day, games, fpg) and (p, day) not in gone and p not in plan[day].values()]
@@ -936,6 +1004,10 @@ def cmd_week(d, a):
     for item in filter(str.strip, (getattr(a, "play", None) or "").split(",")):  # "Name=P": his play chance from today
         name, _, p = item.rpartition("=")
         pid = find_mine(d, find_roster(d, MY_ROSTER)["players"], name.strip())
+        if pid in (find_roster(d, MY_ROSTER).get('reserve') or []):
+            sys.exit("--play cannot activate an IR player. Use --return Player=YYYY-MM-DD:P.")
+        if pid in d.get('activation_days', {}):
+            sys.exit('Use the probability in --return, not a second --play override for that player.')
         try:
             p = float(p)
         except ValueError:
@@ -978,7 +1050,7 @@ def cmd_week(d, a):
             team = pool.get(old, {}).get("team")
             # His latest tipped game must be final: one in progress has expired the earlier score and isn't lockable yet.
             last = max((day for day in w["games"].get(old, {}) if day < d["today"] or tipped(day, team)), default=None)
-            posted = old not in base.values() and last is not None and (last < d["today"] or final(last, team))
+            posted = old not in base.values() and last is not None and completed_or_replay(d, last, team)
             line = slot_line(mc, i, *stop_moments(slot_days(w["left"], p, *feeds_of(w, i)[:1], games, fpg, feeds_of(w, i)[1])))
             print((f"  move {short(pool, p)} from {now[p]} to {SLOTS[i]}" if p in now else
                    f"  start {short(pool, p)} ({w['exp'][p]:.1f}) at {SLOTS[i]}")
@@ -1058,7 +1130,8 @@ def cmd_week(d, a):
         print("No slot locked yet. After you lock in Sleeper, record it: ./gm.py lock \"<player>\" <score> --commit "
               "(a locked player keeps his slot and can't feed).")
     elif a.locked is None:
-        print("Locked this week (recorded with lock --commit; --locked overrides): "
+        print(("Locked in this scenario (includes assumptions): " if d.get('scenario') else
+               "Locked this week (recorded with lock --commit; --locked overrides): ")
               + ", ".join(f"{short(pool, p)} {x:.1f}" for p, x in saved_locks(d).items() if p in d["locked"]))
     for f in flags:
         print("FLAG: " + f)
@@ -1198,6 +1271,8 @@ def lock_path(d):
 def lock_records(d):
     """{pid: (locked score, roster_id that locked him, his slot index or None)} as recorded this week; a bare score (an
     older record) is ours, slot unknown. Missing or unreadable = none."""
+    if "scenario_records" in d:
+        return d["scenario_records"]
     try:
         with open(lock_path(d)) as f:
             return {str(p): (float(x[0]), int(x[1]), int(x[2]) if len(x) > 2 else None) if isinstance(x, list)
@@ -1233,9 +1308,71 @@ def locked_pids(d, names):
     return [find_mine(d, r["players"], n.strip()) for n in names.split(",") if n.strip()]
 
 
+def apply_scenarios(d, a):
+    """Apply explicit what-ifs to a copy. Confirmed records and observed rosters stay untouched."""
+    assumptions, returns = getattr(a, "assume_lock", []) or [], getattr(a, "returns", []) or []
+    if not (assumptions or returns):
+        return d
+    if getattr(a, "commit", False) or getattr(a, "uncommit", False):
+        sys.exit("Scenarios cannot be combined with --commit or --uncommit.")
+    if assumptions and getattr(a, "locked", None) is not None:
+        sys.exit("Use --assume-lock with exact scores instead of combining it with --locked.")
+    d = copy.deepcopy(d)
+    records = dict(lock_records(d))
+    messages, seen = [], set()
+    for item in assumptions:
+        name, sep, raw = item.rpartition("=")
+        try:
+            score = float(raw)
+        except ValueError:
+            score = float('nan')
+        if not sep or not name.strip() or not math.isfinite(score):
+            sys.exit("--assume-lock wants Player=score with a finite score.")
+        pid, r = find_rostered(d, name.strip())
+        if pid in seen or pid not in (r.get("starters") or []):
+            sys.exit("Each assumed lock must name a different current starter.")
+        if pid in records and records[pid][0] != score:
+            sys.exit(f"{short(d['pool'], pid)} already has a confirmed score; correct it separately.")
+        seen.add(pid)
+        records[pid] = (score, r["roster_id"], r["starters"].index(pid))
+        messages.append(f"assumed lock {short(d['pool'], pid)} {score:.1f} at {SLOTS[r['starters'].index(pid)]}")
+    d["scenario_records"] = records
+    d["assumed_pids"] = seen
+    r = find_roster(d, MY_ROSTER)
+    for item in returns:
+        name, sep, raw = item.rpartition("=")
+        date, colon, probability = raw.rpartition(":")
+        try:
+            day, p = datetime.date.fromisoformat(date), float(probability)
+        except ValueError:
+            day, p = None, -1
+        if not sep or not colon or day is None or not 0 <= p <= 1:
+            sys.exit("--return wants Player=YYYY-MM-DD:P with P from 0 to 1.")
+        pid = find_mine(d, r["players"], name.strip())
+        if pid not in (r.get('reserve') or []):
+            sys.exit('--return requires a player currently on IR; use --play for an active player.')
+        if pid in records or day < d["today"]:
+            sys.exit("A return scenario needs an unlocked player and a date on or after today.")
+        dates = games_of(d, pid, week_games(d["sched"], d["week"]))
+        if not any(g >= day for g in dates):
+            sys.exit("No game remains this week on or after that return date.")
+        r["reserve"] = [q for q in r.get("reserve") or [] if q != pid]
+        if len([q for q in r['players'] if q not in r['reserve']]) > len(ROSTER_POSITIONS):
+            sys.exit("Return would exceed the active roster limit; a roster spot must be available.")
+        d['pool'][pid]['injury_status'] = ''
+        d.setdefault("game_overrides", {})[pid] = {g: p if g >= day else 0.0 for g in dates}
+        d.setdefault('activation_days', {})[pid] = day
+        messages.append(f"assumed activation {short(d['pool'], pid)} from {day}, play {p:.2f} per game")
+    d["scenario"] = messages
+    print("SCENARIO ONLY (confirmed records unchanged): " + "; ".join(messages))
+    return d
+
+
 def commit_lock(d, a):
     """lock <player> <score> --commit records a lock made in Sleeper; --uncommit removes one. The player may be on
     any team: other teams' locks (seen in Sleeper's matchup view) make the matchup lines sharper."""
+    if d.get('scenario'):
+        sys.exit("Cannot commit or undo records from a hypothetical scenario.")
     pool, path = d["pool"], lock_path(d)
     if a.player is None or path is None:
         sys.exit("--commit/--uncommit needs a player: ./gm.py lock \"<player>\" <score> --commit")
@@ -1305,6 +1442,7 @@ def cmd_lock(d, a):
         if not d["sched"]:
             return [1 - Q_DNP] * n_left
         pm = play_map(gm, st, max(d["today"], game + datetime.timedelta(1)), pid)
+        pm.update(d.get('game_overrides', {}).get(pid, {}))
         return [pm[day] for day in after[len(after) - n_left:]]
 
     def with_plays(dd, plays, always=False):
@@ -1332,6 +1470,14 @@ def cmd_lock(d, a):
     if after and (after[0] < d["today"] or tipped(after[0], pool[pid].get("team"))):
         sys.exit(f"Lock window closed: his next game ({after[0].strftime(DAY)}) has tipped; "
                  f"the score from {game.strftime(DAY)} cannot be locked.")
+    gate = score_gate(game, pool[pid].get('team'))
+    if game < d.get('activation_days', {}).get(pid, datetime.date.min):
+        sys.exit('Score predates the assumed activation and cannot be locked in this scenario.')
+    if gate and not getattr(a, 'assume_final', False):
+        print(f"{short(pool, pid)}: {a.score:.1f} FP, {gate}.")
+        return footer(d)
+    if gate:
+        print('SCENARIO ONLY: supplied score assumed final; live finality is unverified.')
     slot = None
     if d["sched"]:
         if a.remaining is not None or a.play is not None:
@@ -1381,7 +1527,7 @@ def cmd_lock(d, a):
             team = pool.get(p, {}).get("team")
             # His latest tipped game: a DNP voids the score before it, and one still in progress has no standing score.
             last = max((day for day in games_of(d, p, wg) if day < d["today"] or tipped(day, team)), default=None)
-            if (p != pid and p not in d["locked"] and last in box.get(p, {}) and (last < d["today"] or final(last, team))
+            if (p != pid and p not in d["locked"] and last in box.get(p, {}) and completed_or_replay(d, last, team)
                     and observed_start(d, r["roster_id"], p, last) is not False):
                 standing[p] = box[p][last]
 
@@ -1433,6 +1579,14 @@ def cmd_lock(d, a):
     if due:
         print(f"Deadline: lock before {tip_text(*due[:2])}" + ("" if due[2] == pid else
               f", when the plan moves {short(pool, due[2])} into his slot: decide before benching him") + ".")
+        print(f"Timing: can hold this score unlocked until {tip_text(*due[:2])}; keep him in his slot, "
+              "and decide before any earlier benching or replacement.")
+    if slot and plays and any(p < 1 for p in plays):
+        certain = lock_slot(with_plays(d, [1.0] * len(plays), True), pid, anchor, game)
+        if certain:
+            line = slot_line(mc, certain[5], certain[0], certain[6]) if mc else certain[0]
+            print(f"Availability sensitivity (his remaining games certain): {'matchup' if mc else 'EV'} line {line:.1f}, "
+                  f"EV {certain[0]:.1f} → {'LOCK' if a.score >= line else 'WAIT'}.")
     if status(pool, pid):
         print(f"NOTE: status {status(pool, pid)}; if he may sit, rerun with a lower --play or --remaining.")
     footer(d)
@@ -1465,14 +1619,23 @@ def eligible_reported(d, ms):
             games = {day: fp for day, fp in box.get(pid, {}).items() if day <= d["today"]}
             if games:
                 day = max(games)
+                if (day < d.get('activation_days', {}).get(pid, datetime.date.min)
+                        or score_gate(day, d['pool'].get(pid, {}).get('team'))):
+                    continue
+                # Sleeper reporting his latest game proves nothing (display lag; Oct 29: Diabaté's 23.0 shown over an
+                # Owner-confirmed 54.5 lock), so keep the record and only note it.
+                x = records.get(pid)
+                if (pid not in d.get('assumed_pids', ()) and x is not None and x != score == games[day]
+                        and x in [fp for dd, fp in games.items() if dd < day]
+                        and completed_or_replay(d, day, d["pool"].get(pid, {}).get("team"))):
+                    print(f"NOTE: lock discrepancy for {short(d['pool'], pid)}: confirmed {x:.1f}, API shows "
+                          f"{score:.1f} from {day:%a}. Keeping the confirmed record; verify in Sleeper (display may lag).")
                 # An earlier score surviving a later completed game exposes a lock (#3), regardless of observations.
                 earlier = (games[day] != score and score in [fp for dd, fp in games.items() if dd < day]
-                           and (day < d["today"] or final(day, d["pool"].get(pid, {}).get("team"))))
+                           and completed_or_replay(d, day, d["pool"].get(pid, {}).get("team")))
                 # So a record of any other score is wrong (Oct 29: Pritchard recorded at his later 12.5, Sleeper showed
-                # the locked 52.5). Sleeper reporting his latest game proves nothing: it showed Diabaté's 23.0 over an
-                # Owner-confirmed 54.5 lock, so that case never warns.
-                x = records.get(pid)
-                if earlier and x is not None and x != score:
+                # the locked 52.5).
+                if earlier and pid not in d.get('assumed_pids', ()) and x is not None and x != score:
                     print(f"WARN: {short(d['pool'], pid)}'s recorded lock {x:.1f} is contradicted: Sleeper reports his locked "
                           f"{score:.1f}. Fix it: ./gm.py lock \"{short(d['pool'], pid)}\" {score:.1f} --commit")
                 if earlier or (games[day] == score and observed_start(d, m["roster_id"], pid, day) is not False):
@@ -1514,6 +1677,13 @@ def pending_locks(d, r, wg, a=None):
         if pid not in played or pid not in d["vals"]:
             continue
         last_day, score = max(played[pid])
+        if last_day < d.get('activation_days', {}).get(pid, datetime.date.min):
+            out.append(f"  {short(pool, pid)}: score predates assumed activation; no lock verdict.")
+            continue
+        gate = score_gate(last_day, pool[pid].get('team'))
+        if gate:
+            out.append(f"  {short(pool, pid)}: {score:.1f} FP, {gate}.")
+            continue
         seen = observed_start(d, r["roster_id"], pid, last_day)
         if seen is False:
             out.append(f"  {short(pool, pid)}: {last_day.strftime(DAY)} score not lockable (a run at or after tip saw him "
@@ -1557,7 +1727,8 @@ def pending_locks(d, r, wg, a=None):
             continue
         row = rows[item]
         i, pid, score, after = row["i"], row["pid"], row["score"], row["after"]
-        tail = (f"  [{row['log']}]" + (" (today: confirm final)" if row["day"] == d["today"] else "")
+        tail = (f"  [{row['log']}]" + (" (FINAL)" if 'states' in CLOCK else
+                                      " (today: confirm final)" if row["day"] == d["today"] else "")
                 + (" (start before tip unobserved: confirm he started it)" if row["unseen"] else ""))
         w = ws[row["sb"]]
         if i in calls:
@@ -1578,7 +1749,19 @@ def pending_locks(d, r, wg, a=None):
         print(f"  {SLOTS[i]:<5}" + lock_report(short(pool, pid), score, d["vals"][pid][1], row["plays"], slot, mline)[0] + tail
               + (f" (lock before {tip_text(*due[:2])}" + ("" if due[2] == pid else f"; {short(pool, due[2])} moves in")
                  + ")" if due else ""))
+        if due:
+            print(f"        Timing: can hold until {tip_text(*due[:2])}; keep him in his slot and decide before benching.")
         value = (slot[0] if mline is None else mline) if slot else wait_value(d["vals"][pid][1], row["plays"])
+        if abs(score - value) <= 2:
+            print(f"        Lean only: score is {score - value:+.1f} FP from the deciding line.")
+        if slot and any(p < 1 for p in row['plays']):
+            overrides = {**d.get('game_overrides', {}).get(pid, {}), **{day: 1.0 for day in after}}
+            dd = dict(d, game_overrides={**d.get('game_overrides', {}), pid: overrides})
+            certain = lock_slot(dd, pid, pid, row['day'])
+            if certain:
+                line = slot_line(mcs[row['sb']], certain[5], certain[0], certain[6]) if mc else certain[0]
+                print(f"        If his remaining games are certain: line {line:.1f}, EV {certain[0]:.1f} "
+                      f"→ {'LOCK' if score >= line else 'WAIT'}.")
         if score >= value:
             gm = games_of(d, pid, wg)
             st = "" if status(pool, pid) in DTD else status(pool, pid)
@@ -1630,7 +1813,8 @@ def feed_call(pool, w, row, choice, lanes, reach, prices, label="slot wait value
             f"; cheapest other slot he reaches: {alts[0][0]:.1f} via {SLOTS[alts[0][1]]}, {starter(alts[0][1])}"
             if alts and i not in choice else "") + ")"
     return (f"{name}: {score:.1f} FP → {verdict}" + (f" (lock before {tip_text(*due[:2])}"
-            + ("" if due[2] == pid else f"; {short(pool, due[2])} moves in") + ")" if due else ""))
+            + ("" if due[2] == pid else f"; {short(pool, due[2])} moves in")
+            + "; can hold in place until then, decide before benching)" if due else ""))
 
 
 def replay(base, rolls, days, games, fpg, box, pos):
@@ -2416,7 +2600,7 @@ def test_lineup_eligibility():
     with patch(__name__ + ".box_scores", return_value=boxes), patch(__name__ + ".saved_locks", return_value={"a": 100.0}), \
             contextlib.redirect_stdout(io.StringIO()) as out:
         eligible_reported(d, late)
-    assert "contradicted" not in out.getvalue(), out.getvalue()
+    assert "contradicted" not in out.getvalue() and "Keeping the confirmed record" in out.getvalue(), out.getvalue()
     benched = [dict(ms[0], starters=["0"], players=["a"])]
     with patch(__name__ + ".box_scores", return_value=boxes), patch(__name__ + ".saved_locks", return_value={"a": 100.0}), \
             contextlib.redirect_stdout(io.StringIO()) as out:
@@ -3314,6 +3498,98 @@ def test_matchup_lines():
         assert "matchup lines unavailable (Sleeper matchup unavailable (down))" in out.getvalue()
 
 
+def test_advisor_scenarios():
+    from unittest.mock import patch
+    import copy
+    args = lambda **kw: argparse.Namespace(**dict(dict(assume_lock=[], returns=[], locked=None,
+                                                       commit=False, uncommit=False), **kw))
+    d = lock_fixture()
+    original = copy.deepcopy(d)
+    with tempfile.TemporaryDirectory() as tmp:
+        d['lock_path'] = os.path.join(tmp, 'locks.json')
+        with open(d['lock_path'], 'w') as f:
+            json.dump({'s0': [55, MY_ROSTER, 0]}, f)
+        before = open(d['lock_path']).read()
+        with contextlib.redirect_stdout(io.StringIO()):
+            scenario = apply_scenarios(d, args(assume_lock=['S1=67']))
+        assert saved_locks(scenario) == {'s0': 55.0, 's1': 67.0}
+        assert saved_locks(d) == {'s0': 55.0} and open(d['lock_path']).read() == before
+        scenario['locked'] = locked_pids(scenario, None)
+        scenario['lock_scores'] = saved_locks(scenario)
+        states = slot_states(scenario, week_context(scenario, True), {'s1': 10})
+        assert states[:2] == [(55.0, 0.0), (67.0, 0.0)], states
+    d = original
+    d['rosters'][0]['reserve'] = ['b']
+    d['pool']['b']['injury_status'] = 'Out'
+    with contextlib.redirect_stdout(io.StringIO()):
+        scenario = apply_scenarios(d, args(returns=['B=2026-10-22:0.75']))
+    w = week_context(scenario)
+    assert 'b' in w['games'] and w['games']['b'][datetime.date(2026, 10, 20)] == 0
+    assert w['games']['b'][datetime.date(2026, 10, 22)] == .75 and w['fpg']['b'] == 30
+    assert d['rosters'][0]['reserve'] == ['b'] and d['pool']['b']['injury_status'] == 'Out'
+    with patch(__name__ + '.box_scores', return_value={'b': {datetime.date(2026, 10, 20): 100}}), \
+            contextlib.redirect_stdout(io.StringIO()):
+        assert eligible_reported(scenario, [dict(roster_id=MY_ROSTER, starters=['b'], starters_points=[100])]) == {}
+    for kw in (dict(assume_lock=['S1=nan']), dict(assume_lock=['S1=67'], commit=True),
+               dict(assume_lock=['S1=67'], locked='S1'), dict(returns=['B=2026-10-22:2'])):
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                apply_scenarios(d, args(**kw))
+            except SystemExit:
+                pass
+            else:
+                raise AssertionError(kw)
+    day = datetime.date(2026, 10, 20)
+    with patch.dict(CLOCK, now=datetime.datetime(2026, 10, 21, 3),
+                    tips={(day, 'Ta'): datetime.datetime(2026, 10, 20, 23)},
+                    states={(day, 'Ta'): 'LIVE'}):
+        assert not final(day, 'Ta')
+        assert 'LIVE' in score_gate(day, 'Ta')
+        CLOCK['states'][(day, 'Ta')] = 'FINAL'
+        assert final(day, 'Ta') and score_gate(day, 'Ta') == ''
+        CLOCK['states'] = {}
+        assert 'UNKNOWN' in score_gate(day, 'Ta') and not final(day, 'Ta')
+    d = lock_fixture()
+    d['today'] = datetime.date(2026, 10, 21)
+    a = argparse.Namespace(player='A', score=38, locked=None, game=None, slot_of=None,
+                           remaining=None, play=None)
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        cmd_lock(d, a)
+    assert 'A: 38.0 FP → LOCK' in out.getvalue(), out.getvalue()
+    assert 'Availability sensitivity (his remaining games certain): EV line 40.0, EV 40.0 → WAIT.' in out.getvalue()
+
+
+def test_live_score_safety():
+    from unittest.mock import patch
+    d = lock_fixture()
+    day = d['today']
+    # Across midnight, a live game is still live even after the old three-hour estimate.
+    d['today'] += datetime.timedelta(days=1)
+    boxes = {'a': {day: 80.0}}
+    d['sched'].append(dict(week=1, date=day.isoformat(), home=dict(team='Ta'), away=dict(team='Za')))
+    with patch.dict(CLOCK, now=datetime.datetime(2026, 10, 21, 3),
+                    tips={(day, 'Ta'): datetime.datetime(2026, 10, 20, 23)},
+                    states={(day, 'Ta'): 'LIVE'}), patch(__name__ + '.box_scores', return_value=boxes):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            pending_locks(d, d['rosters'][0], week_games(d['sched'], 1))
+        assert 'A: 80.0 FP, LIVE' in out.getvalue() and '→ LOCK' not in out.getvalue(), out.getvalue()
+        CLOCK['states'][(day, 'Ta')] = 'FINAL'
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            pending_locks(d, d['rosters'][0], week_games(d['sched'], 1))
+        assert 'A: 80.0 FP → LOCK' in out.getvalue(), out.getvalue()
+        assert 'Timing: can hold' in out.getvalue(), out.getvalue()
+    event = dict(date='2026-10-20T23:00Z', status=dict(type=dict(state='in', completed=False)),
+                 competitions=[dict(competitors=[dict(homeAway='away', team=dict(abbreviation='Za')),
+                                                  dict(homeAway='home', team=dict(abbreviation='Ta'))])])
+    with tempfile.TemporaryDirectory() as tmp, patch(__name__ + '.CACHE', tmp):
+        with patch(__name__ + '.fetch', return_value=dict(events=[event])):
+            assert game_states(d['sched'], [day])[(day, 'Ta')] == 'LIVE'
+        os.utime(os.path.join(tmp, f'game-states-{day}.json'), (0, 0))
+        event['status']['type'] = dict(state='post', completed=True)
+        with patch(__name__ + '.fetch', return_value=dict(events=[event])):
+            assert game_states(d['sched'], [day])[(day, 'Ta')] == 'FINAL'
+
+
 def test():
     from unittest.mock import patch
     with patch(__name__ + ".fetch", side_effect=OSError("tests run offline")):  # a test that needs data patches fetch
@@ -3321,6 +3597,8 @@ def test():
 
 
 def run_tests():
+    test_advisor_scenarios()
+    test_live_score_safety()
     test_review()
     test_review_pooled()
     test_matchup_lines()
@@ -3785,6 +4063,14 @@ def main():
     sub.add_parser("standings")
     sub.add_parser("review").add_argument("--week", type=int)
     sub.add_parser("changes").add_argument("--no-write", action="store_true")
+    for name in ("week", "lock", "matchup"):
+        parser = sub.choices[name]
+        parser.add_argument("--assume-lock", action="append", default=[], metavar="PLAYER=FP",
+                            help="hypothetical exact-score lock; repeat for multiple players; no record written")
+        parser.add_argument("--return", dest="returns", action="append", default=[], metavar="PLAYER=DATE:P",
+                            help="hypothetical IR activation from YYYY-MM-DD with play chance P; repeatable")
+    sub.choices['lock'].add_argument('--assume-final', action='store_true',
+                                    help='model a supplied score as final; not proof of a finished game')
     a = ap.parse_args()
     if a.test:
         return test()
@@ -3794,7 +4080,17 @@ def main():
         ap.error("use --commit or --uncommit, not both")
     if a.cmd == "lock" and not a.uncommit and (a.player is None) != (a.score is None):
         ap.error("lock needs both <player> and <score>, or neither for pending calls")
-    d = load(a)
+    if a.cmd == 'lock' and (a.commit or a.uncommit) and (
+            a.assume_lock or a.returns or a.assume_final):
+        ap.error('scenario flags cannot be combined with --commit or --uncommit')
+    if a.cmd == 'lock' and a.assume_final and a.player is None:
+        ap.error('--assume-final requires an explicit player and score')
+    d = apply_scenarios(load(a), a)
+    if a.cmd in ('week', 'lock', 'matchup', 'fa'):
+        reserve = find_roster(d, MY_ROSTER).get('reserve') or []
+        if reserve:
+            print('Excluded IR players: ' + ', '.join(short(d['pool'], p) for p in reserve) + '. No return games counted.'
+                  + (' Use --return with a date and probability to model activation.' if a.cmd != 'fa' else ''))
     globals()["cmd_" + a.cmd](d, a)
 
 

@@ -16,6 +16,7 @@ PY=${PY:-/usr/bin/python3}  # CI sets PY to its 3.8
 $PY draft.py --test
 $PY rebuild_board.py --test
 $PY gm.py --test
+$PY scripts/check_planner.py
 $PY trade.py --test
 $PY scripts/check_docs.py
 git diff --cached --check
