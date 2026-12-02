@@ -1953,7 +1953,7 @@ def cmd_review(d, a):
     # not injury calls. Upgrade: snapshot each day's play chances if injury calls turn out to be the leak.
     w = week_context(dict(d, today=days[0], pool={p: dict(v, injury_status="") for p, v in pool.items()}))
     print(f"  {'Slot':<5}{'Player':<20}{'Counted':>8} {'(from)':<11}{'Policy':>7}{'Hindsight':>10}{'Leak':>6}  Cause")
-    totals, worst, agree, unknown, all_counted = [0.0, 0.0, 0.0], None, [], 0, 0.0
+    totals, worst, agree, unknown, all_counted, sources = [0.0, 0.0, 0.0], None, [], 0, 0.0, []
     slot_rolls = {i: [(day, p) for day in days for p in [slot_who(day, w["base"].get(i), feeds_of(w, i)[0], w["games"], w["fpg"])] if p]
                   for i in range(len(SLOTS))}
     pol, lines, vias = replay(w["base"], slot_rolls, days, w["games"], w["fpg"], box, w["pos"])
@@ -2005,6 +2005,7 @@ def cmd_review(d, a):
             causes.append(f"{len(feeds)} feed(s) planned, adherence unknown")
         leak = None if policy is None else policy - counted
         all_counted += counted
+        sources.append(src)
         if leak is not None:  # an unknown slot stays out of all three totals, so they compare like with like
             totals = [totals[0] + counted, totals[1] + policy, totals[2] + hind]
             if worst is None or leak > worst[1]:
@@ -2016,6 +2017,7 @@ def cmd_review(d, a):
     gap = f" (policy unknown in {unknown} slot(s); totals leave them out)" if unknown else ""
     print(f"  Totals: counted {totals[0]:.1f} | policy {totals[1]:.1f} | hindsight {totals[2]:.1f} (an upper bound, not a target){gap}")
     official = official_total(d, d["week"])
+    verified = official is not None and abs(official - all_counted) < 0.05
     if official is None:
         print(f"NOTE: Sleeper's official week {d['week']} total is unknown (no saved fpts records bracket it). Its per-slot "
               "points for a closed week can drift (#18), so a Counted value from Sleeper is unverified.")
@@ -2030,7 +2032,9 @@ def cmd_review(d, a):
               + ("" if all(agree) else ": Sleeper shows the latest game, not the lock (issue allmanr/fb-gm#3)") + ".")
     print(f"Outcome line: week {d['week']} execution: counted {totals[0]:.1f}, policy {totals[1]:.1f}, hindsight {totals[2]:.1f}; "
           f"policy − counted {totals[1] - totals[0]:+.1f}{gap}; "
-          + (f"largest leak {worst[0]} {worst[1]:+.1f} ({worst[2]})." if worst and worst[1] > 0.05 else "no slot below policy."))
+          + (f"largest leak {worst[0]} {worst[1]:+.1f} ({worst[2]})." if worst and worst[1] > 0.05 else "no slot below policy.")
+          + ("" if verified or set(sources) <= {"lock", "no games", "empty slot"} else
+             " UNVERIFIED: Counted is not checked against Sleeper's official total; don't treat these leaks as fact."))
     print("NOTE: policy replays week's Monday base lineup and plan with this session's roster and board, everyone healthy and no "
           "same-night reuse; it is not the board as it stood that week. It decides each night's bench scores jointly, as lock does"
           + (f" ({vias} via lock(s); a row's \"policy: X\" names whose points the policy counts there)" if vias else "")
@@ -3337,7 +3341,7 @@ def test_review():
     ms2 = [{"roster_id": MY_ROSTER, "starters": starters, "starters_points": pts}]
     d["fpts_path"] = os.path.join(tmp.name, "fpts.json")
     text = run([rows], [ms2])
-    assert "official week 1 total is unknown" in text, text
+    assert "official week 1 total is unknown" in text and "UNVERIFIED" in text, text
     assert "Sleeper shows his Wed game, not his final: likely locked" in text, text
     counted = sum(float(m.group(1)) for m in re.finditer(r"^  \S+\s+\S+\s+(-?[\d.]+) \(", text, re.M))  # all 9 slots
     for official, want in ((counted, f"Counted matches Sleeper's official week 1 total, {counted:.1f}."),
@@ -3345,7 +3349,7 @@ def test_review():
         with open(d["fpts_path"], "w") as f:
             json.dump({"1": {str(MY_ROSTER): official}}, f)
         text = run([rows], [ms2])
-        assert want in text, (want, text)
+        assert want in text and ("UNVERIFIED" in text) == want.startswith("WARN"), (want, text)
     tmp.cleanup()
     # The week is over on a later day, or on its last day once every game there tipped 3 h ago (Codex P2: Sunday night).
     sun, now = datetime.date(2026, 10, 25), datetime.datetime(2026, 10, 26, 3, 0)
