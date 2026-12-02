@@ -26,9 +26,10 @@ repo; without it, run only `smoke.sh offline`.
 .claude/skills/run-fb-gm/smoke.sh offline  # ~3 s: no network, no private/ needed
 ```
 
-Each step prints `ok <name>` or `FAIL <name> (exit N): <file>`; a step fails on a non-zero exit or any
-`REFUSING`/`Traceback` in its output. Full output lands in `/tmp/fb-gm-smoke/<name>.txt` (override with
-`OUT=`). The script exits 1 if anything failed.
+Each step prints `ok <name>` or `FAIL <name> (exit N): <file>`; a step fails on a non-zero exit or a
+`Traceback` in its output. Full output lands in `/tmp/fb-gm-smoke/<name>.txt` (override with
+`OUT=`). The script exits 1 if anything failed. A `REFUSING` stops the run at once with exit 2 and prints
+the refusal: report it verbatim and give no advice until it's fixed (CLAUDE.md rule 2).
 
 After changing a command, run it alone the same way and read the output:
 

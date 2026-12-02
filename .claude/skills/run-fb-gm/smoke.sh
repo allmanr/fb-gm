@@ -12,7 +12,10 @@ fail=0
 run() {  # run <name> <cmd...>: exit 0 and no REFUSING/Traceback, output kept in $OUT/<name>.txt
   name=$1; shift
   "$@" > "$OUT/$name.txt" 2>&1; rc=$?
-  if [ $rc -ne 0 ] || grep -qE 'REFUSING|Traceback' "$OUT/$name.txt"; then
+  if grep -q REFUSING "$OUT/$name.txt"; then  # fail closed (CLAUDE.md rule 2): no later command may advise
+    echo "REFUSING in $name; stopping. Fix this before any advice:"; grep REFUSING "$OUT/$name.txt"; exit 2
+  fi
+  if [ $rc -ne 0 ] || grep -q Traceback "$OUT/$name.txt"; then
     echo "FAIL $name (exit $rc): $OUT/$name.txt"; fail=1
   else
     echo "ok   $name ($(wc -l < "$OUT/$name.txt") lines)"
