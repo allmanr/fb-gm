@@ -59,6 +59,25 @@ Record the opponent's locks the same way, with the score Sleeper's matchup view 
 
 Run a live command after setting your lineup and before tip. Each live run except `changes --no-write` records starting-lineup observations under `private/state/lineups-<season>-w<week>.json`. A pending `./gm.py lock` call is withheld ("score not lockable") only when a run at or after that game's tip saw the player out of the starting lineup. A call whose start before tip no run observed (e.g. the week's first run came after the game) still gets its verdict, marked "start before tip unobserved: confirm he started it". `--date`, historical-week runs and `review` do not record observations.
 
+### Compare lock and return scenarios
+
+`week`, `lock` and `matchup` accept repeatable scenario flags. Replace the placeholder names with players on the roster:
+
+```sh
+./gm.py lock --assume-lock "Starter A=52" --assume-lock "Starter B=48"
+./gm.py week --return "Reserve A=2026-11-20:0.75"
+```
+
+`--assume-lock Player=FP` fixes the current starter's score and slot for this calculation. It accepts our starters or opponents' starters. The header labels these locks as assumptions. Confirmed records stay unchanged. Do not combine it with names-only `--locked` or with `--commit` or `--uncommit`.
+
+`--return Player=YYYY-MM-DD:P` models activation from IR on that date, with play probability `P` for each scheduled game from then on. Earlier games get no credit. A roster spot must be available. This is an availability assumption, not medical clearance. An ordinary run excludes IR players and lists them explicitly. `--play` cannot activate a player from IR.
+
+Live lock calls require ESPN's completed-game status. LIVE and UNKNOWN scores get no lock verdict, including games still running after midnight. States refresh every 30 seconds until final. `./gm.py lock "Starter A" 52 --assume-final` explicitly models a supplied score as final when that status is unverified. It does not record a lock.
+
+A lock verdict describes the value of banking the score. The separate timing line says how long you can preserve it while waiting for news or other results. Keep the player in his slot and decide before benching him or replacing him. A manual lock check also prints the line if that player's remaining games were certain to be played.
+
+An API score mismatch produces a discrepancy note and retains the Owner-confirmed record. Check the app before correcting the ledger. The planner maximizes each day's marginal bench allocation, but does not solve every adaptive assignment across the whole week. `python3 scripts/check_planner.py` checks small exhaustive allocation fixtures without sharing a player's games between slots.
+
 Moves made entirely between tool runs remain invisible. Confirm the score is still lockable in Sleeper before acting. A manual `lock "<player>" <score>` check assumes you have confirmed eligibility; it also prints the whole-team expected total for locking vs waiting, with week's plan replanned both ways. The win model drops reported latest-game scores that a run saw benched at or after tip, using remaining games instead; API scores that retain an earlier game after a later game finishes also remain usable, and recorded locks remain exact. API points can show an earlier locked game once a player plays again, but automatic detection of those locks remains [#4](https://github.com/allmanr/fb-gm/issues/4).
 
 Play chances come from the official NBA injury report for the games it lists (Probable 75%, Questionable 50%, Doubtful 25%, Out 0) and otherwise from Sleeper's tag: DTD or GTD is 50% for the next game and 75% for later games, Out is 0 all week. `gm.py` says which source it used. Use current injury news and `lock --play P` (or `week --play "Name=P,Name=P"`) when those assumptions do not fit.
