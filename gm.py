@@ -401,7 +401,7 @@ def load(a):
         if not a.date:
             CLOCK['states'] = game_states(sched, [day for day in days if day <= today])
     if not a.date and not getattr(a, "no_write", False):
-        record_fpts(d["rosters"], fpts_path(d))
+        record_fpts(d["rosters"], fpts_path(d), d["state"]["week"])
     if not a.date and week == d["state"]["week"] and a.cmd != "review" and not getattr(a, "no_write", False):
         path = os.path.join(STATE, f"lineups-{d['league']['season']}-w{week}.json")
         d["lineup_since"], d["lineup_runs"] = observe_lineups(d["rosters"], datetime.datetime.utcnow(), path)
@@ -412,17 +412,18 @@ def fpts_path(d):
     return d.get("fpts_path") or os.path.join(STATE, f"fpts-{d['league']['season']}.json")
 
 
-def record_fpts(rosters, path):
+def record_fpts(rosters, path, current_week):
     """Save Sleeper's official season points under the number of closed weeks they cover (#18).
 
     Roster settings.fpts is the official locked total over closed weeks only, while /matchups/N points for a closed
     week drift. W-L-T counts two games a week (H2H + median), so it says how many weeks fpts covers. A record is
-    skipped when rosters disagree on that count (Sleeper mid-update)."""
+    skipped unless every roster's count is Sleeper's current week - 1: that catches a mid-update, and the playoffs,
+    where W-L-T stops at week 20 but fpts may keep growing."""
     pts = lambda s: s.get("fpts", 0) + s.get("fpts_decimal", 0) / 100
     games = {sum((r.get("settings") or {}).get(k, 0) for k in ("wins", "losses", "ties")) for r in rosters}
-    if len(games) != 1 or next(iter(games)) % 2:
+    if games != {2 * (current_week - 1)} or current_week < 2:
         return
-    closed = next(iter(games)) // 2
+    closed = current_week - 1
     try:
         with open(path) as f:
             saved = json.load(f)
@@ -3367,13 +3368,15 @@ def test_official_totals():
     d = {"fpts_path": os.path.join(tmp.name, "fpts.json")}
     ros = lambda w, l, f, dec: [{"roster_id": rid, "settings": {"wins": w, "losses": l, "fpts": f + rid, "fpts_decimal": dec}}
                                 for rid in (1, MY_ROSTER)]
-    record_fpts(ros(1, 1, 400, 50), d["fpts_path"])   # 2 games: week 1 closed
-    record_fpts(ros(3, 1, 850, 0), d["fpts_path"])    # 4 games: weeks 1-2
+    record_fpts(ros(1, 1, 400, 50), d["fpts_path"], 2)   # 2 games: week 1 closed
+    record_fpts(ros(3, 1, 850, 0), d["fpts_path"], 3)    # 4 games: weeks 1-2
+    record_fpts(ros(3, 1, 999, 0), d["fpts_path"], 4)    # week 3 not processed yet (still 4 games): no record
     assert official_total(d, 1) == 400.5 + MY_ROSTER and official_total(d, 2) == 449.5, json.load(open(d["fpts_path"]))
+    assert sorted(json.load(open(d["fpts_path"]))) == ["1", "2"]
     assert official_total(d, 3) is None
     mixed = ros(5, 1, 1300, 0)
     mixed[0]["settings"]["losses"] = 2  # rosters disagree (Sleeper mid-update): no record
-    record_fpts(mixed, d["fpts_path"])
+    record_fpts(mixed, d["fpts_path"], 4)
     assert official_total(d, 3) is None
     tmp.cleanup()
 
