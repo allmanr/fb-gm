@@ -59,6 +59,8 @@ Record the opponent's locks the same way, with the score Sleeper's matchup view 
 
 Run a live command after setting your lineup and before tip. Each live run except `changes --no-write` records starting-lineup observations under `private/state/lineups-<season>-w<week>.json`. A pending `./gm.py lock` call is withheld ("score not lockable") only when a run at or after that game's tip saw the player out of the starting lineup. A call whose start before tip no run observed (e.g. the week's first run came after the game) still gets its verdict, marked "start before tip unobserved: confirm he started it". `--date`, historical-week runs and `review` do not record observations.
 
+Sleeper's per-slot matchup points for a closed week drift ([#18](https://github.com/allmanr/fb-gm/issues/18)), so each live run except `--date` and `changes --no-write` also saves every team's official season points (`settings.fpts`) under the number of closed weeks in `private/state/fpts-<season>.json`. `review` and `matchup --week N` compare against the official weekly total those records give, and say when no records bracket the week.
+
 ### Compare lock and return scenarios
 
 `week`, `lock` and `matchup` accept repeatable scenario flags. Replace the placeholder names with players on the roster:

@@ -400,10 +400,53 @@ def load(a):
                      tips=tip_times(sched, days))  # past tips also establish pending-score eligibility
         if not a.date:
             CLOCK['states'] = game_states(sched, [day for day in days if day <= today])
+    if not a.date and not getattr(a, "no_write", False):
+        record_fpts(d["rosters"], fpts_path(d))
     if not a.date and week == d["state"]["week"] and a.cmd != "review" and not getattr(a, "no_write", False):
         path = os.path.join(STATE, f"lineups-{d['league']['season']}-w{week}.json")
         d["lineup_since"], d["lineup_runs"] = observe_lineups(d["rosters"], datetime.datetime.utcnow(), path)
     return d
+
+
+def fpts_path(d):
+    return d.get("fpts_path") or os.path.join(STATE, f"fpts-{d['league']['season']}.json")
+
+
+def record_fpts(rosters, path):
+    """Save Sleeper's official season points under the number of closed weeks they cover (#18).
+
+    Roster settings.fpts is the official locked total over closed weeks only, while /matchups/N points for a closed
+    week drift. W-L-T counts two games a week (H2H + median), so it says how many weeks fpts covers. A record is
+    skipped when rosters disagree on that count (Sleeper mid-update)."""
+    pts = lambda s: s.get("fpts", 0) + s.get("fpts_decimal", 0) / 100
+    games = {sum((r.get("settings") or {}).get(k, 0) for k in ("wins", "losses", "ties")) for r in rosters}
+    if len(games) != 1 or next(iter(games)) % 2:
+        return
+    closed = next(iter(games)) // 2
+    try:
+        with open(path) as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        saved = {}
+    saved[str(closed)] = {str(r["roster_id"]): pts(r.get("settings") or {}) for r in rosters}
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w") as f:
+            json.dump(saved, f, indent=1, sort_keys=True)
+        os.replace(path + ".tmp", path)
+    except OSError as e:
+        print(f"NOTE: official weekly totals could not be saved ({e}).")
+
+
+def official_total(d, week, rid=MY_ROSTER):
+    """Sleeper's official locked total for a closed week, from the fpts records bracketing it; None if unknown."""
+    try:
+        with open(fpts_path(d)) as f:
+            saved = json.load(f)
+        before = 0.0 if week == 1 else saved[str(week - 1)][str(rid)]
+        return round(saved[str(week)][str(rid)] - before, 2)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def observe_lineups(rosters, now, path):
@@ -1910,7 +1953,7 @@ def cmd_review(d, a):
     # not injury calls. Upgrade: snapshot each day's play chances if injury calls turn out to be the leak.
     w = week_context(dict(d, today=days[0], pool={p: dict(v, injury_status="") for p, v in pool.items()}))
     print(f"  {'Slot':<5}{'Player':<20}{'Counted':>8} {'(from)':<11}{'Policy':>7}{'Hindsight':>10}{'Leak':>6}  Cause")
-    totals, worst, agree, unknown = [0.0, 0.0, 0.0], None, [], 0
+    totals, worst, agree, unknown, all_counted = [0.0, 0.0, 0.0], None, [], 0, 0.0
     slot_rolls = {i: [(day, p) for day in days for p in [slot_who(day, w["base"].get(i), feeds_of(w, i)[0], w["games"], w["fpg"])] if p]
                   for i in range(len(SLOTS))}
     pol, lines, vias = replay(w["base"], slot_rolls, days, w["games"], w["fpg"], box, w["pos"])
@@ -1951,10 +1994,17 @@ def cmd_review(d, a):
             final = box.get(anchor, {}).get(max(gm)) if gm else None
             counted, src = ((reported[anchor], "Sleeper") if anchor in reported else (final or 0.0, "final game") if gm
                             else (0.0, "no games") if anchor else (0.0, "empty slot"))
-            causes += ["no lock recorded" + (" (his final game: DNP)" if final is None else " (final game counted)")] if gm else []
+            earlier = [day for day in gm if day < max(gm) and abs(box.get(anchor, {}).get(day, -1e9) - counted) < 0.05]
+            if gm and src == "Sleeper" and (final is None or abs(counted - final) >= 0.05):
+                causes.append(f"no lock recorded; Sleeper shows his {max(earlier):%a} game, not his final"
+                              + (" (DNP)" if final is None else "") + ": likely locked" if earlier else
+                              "no lock recorded; Sleeper's score matches none of his games")
+            elif gm:
+                causes.append("no lock recorded" + (" (his final game: DNP)" if final is None else " (final game counted)"))
         if feeds:
             causes.append(f"{len(feeds)} feed(s) planned, adherence unknown")
         leak = None if policy is None else policy - counted
+        all_counted += counted
         if leak is not None:  # an unknown slot stays out of all three totals, so they compare like with like
             totals = [totals[0] + counted, totals[1] + policy, totals[2] + hind]
             if worst is None or leak > worst[1]:
@@ -1965,6 +2015,16 @@ def cmd_review(d, a):
               + "; ".join(causes) + policy_who)
     gap = f" (policy unknown in {unknown} slot(s); totals leave them out)" if unknown else ""
     print(f"  Totals: counted {totals[0]:.1f} | policy {totals[1]:.1f} | hindsight {totals[2]:.1f} (an upper bound, not a target){gap}")
+    official = official_total(d, d["week"])
+    if official is None:
+        print(f"NOTE: Sleeper's official week {d['week']} total is unknown (no saved fpts records bracket it). Its per-slot "
+              "points for a closed week can drift (#18), so a Counted value from Sleeper is unverified.")
+    elif abs(official - all_counted) < 0.05:
+        print(f"Counted matches Sleeper's official week {d['week']} total, {official:.1f}.")
+    else:
+        print(f"WARN: Counted sums to {all_counted:.1f} but Sleeper's official week {d['week']} total is {official:.1f} "
+              f"({all_counted - official:+.1f}). Per-slot points for a closed week drift (#18), so Counted and the leaks are "
+              "unreliable. Record locks with lock --commit during the week to make them exact.")
     if agree:
         print(f"Sleeper's reported points equal the lock record in {sum(agree)} of {len(agree)} locked slot(s)"
               + ("" if all(agree) else ": Sleeper shows the latest game, not the lock (issue allmanr/fb-gm#3)") + ".")
@@ -2383,6 +2443,13 @@ def cmd_matchup(d, a):
         return sum(v[p] for p in best_lineup(act, v).values()), sum(e[p] for p in best_lineup(act, e).values())
 
     print(f"Week {d['week']}: {d['team'][MY_ROSTER]} vs {d['team'][opp['roster_id']] if opp else 'BYE'}")
+    if d["week"] < d.get("state", {}).get("week", d["week"]):  # a closed week: Sleeper's matchup points drift (#18)
+        tot = {rid: official_total(d, d["week"], rid) for rid in (MY_ROSTER, opp and opp["roster_id"]) if rid}
+        if all(x is not None for x in tot.values()):
+            print("  Official final (Sleeper fpts): " + ", ".join(f"{d['team'][rid]} {x:.1f}" for rid, x in tot.items())
+                  + ". The per-slot points below can drift for a closed week (#18); trust these totals.")
+        else:
+            print("  NOTE: closed week with no saved official totals; the points below can drift (#18). Check results in Sleeper.")
     _, recorded = all_locks(d)
     for m in [me] + ([opp] if opp else []):
         sv, se = strength(m["roster_id"])
@@ -3263,6 +3330,22 @@ def test_review():
     assert "equal the lock record in 1 of 3" in text and "issue allmanr/fb-gm#3" in text, text
     text = run(OSError("offline"), [ms])
     assert "counted, policy and hindsight unknown" in text and "Totals" not in text, text
+    # Sleeper's per-slot points for a closed week drift (#18): check Counted against the official fpts records.
+    starters = d["rosters"][0]["starters"]
+    pts = [0.0] * 9
+    pts[starters.index("a")] = 20.0  # a's earlier (Wed) game, not his 45 final: an unrecorded lock
+    ms2 = [{"roster_id": MY_ROSTER, "starters": starters, "starters_points": pts}]
+    d["fpts_path"] = os.path.join(tmp.name, "fpts.json")
+    text = run([rows], [ms2])
+    assert "official week 1 total is unknown" in text, text
+    assert "Sleeper shows his Wed game, not his final: likely locked" in text, text
+    counted = sum(float(m.group(1)) for m in re.finditer(r"^  \S+\s+\S+\s+(-?[\d.]+) \(", text, re.M))  # all 9 slots
+    for official, want in ((counted, f"Counted matches Sleeper's official week 1 total, {counted:.1f}."),
+                           (counted + 99.0, "WARN: Counted sums to")):
+        with open(d["fpts_path"], "w") as f:
+            json.dump({"1": {str(MY_ROSTER): official}}, f)
+        text = run([rows], [ms2])
+        assert want in text, (want, text)
     tmp.cleanup()
     # The week is over on a later day, or on its last day once every game there tipped 3 h ago (Codex P2: Sunday night).
     sun, now = datetime.date(2026, 10, 25), datetime.datetime(2026, 10, 26, 3, 0)
@@ -3272,6 +3355,23 @@ def test_review():
     for tip, over in ((now - datetime.timedelta(hours=3), True), (now - datetime.timedelta(hours=2), False), (None, False)):
         with patch(__name__ + ".tip_times", return_value={(sun, "A"): tip, (sun, "H"): tip} if tip else {}):
             assert week_over(sched, sun, sun, now) is over, (tip, over)
+
+
+def test_official_totals():
+    """record_fpts files fpts under the closed-week count (W-L-T / 2); official_total differences the records (#18)."""
+    tmp = tempfile.TemporaryDirectory()
+    d = {"fpts_path": os.path.join(tmp.name, "fpts.json")}
+    ros = lambda w, l, f, dec: [{"roster_id": rid, "settings": {"wins": w, "losses": l, "fpts": f + rid, "fpts_decimal": dec}}
+                                for rid in (1, MY_ROSTER)]
+    record_fpts(ros(1, 1, 400, 50), d["fpts_path"])   # 2 games: week 1 closed
+    record_fpts(ros(3, 1, 850, 0), d["fpts_path"])    # 4 games: weeks 1-2
+    assert official_total(d, 1) == 400.5 + MY_ROSTER and official_total(d, 2) == 449.5, json.load(open(d["fpts_path"]))
+    assert official_total(d, 3) is None
+    mixed = ros(5, 1, 1300, 0)
+    mixed[0]["settings"]["losses"] = 2  # rosters disagree (Sleeper mid-update): no record
+    record_fpts(mixed, d["fpts_path"])
+    assert official_total(d, 3) is None
+    tmp.cleanup()
 
 
 def test_review_pooled():
@@ -3608,6 +3708,7 @@ def run_tests():
     test_advisor_scenarios()
     test_live_score_safety()
     test_review()
+    test_official_totals()
     test_review_pooled()
     test_matchup_lines()
     test_reuse()
