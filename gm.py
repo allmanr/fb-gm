@@ -2355,6 +2355,11 @@ def matchup_for(d, w, a):
     return mc
 
 
+def play_chances(d, p, wg):
+    """{date: play chance} for his games this week, with scenario overrides (--return) applied."""
+    return {**play_map(games_of(d, p, wg), status(d["pool"], p), d["today"], p), **d.get("game_overrides", {}).get(p, {})}
+
+
 def cmd_matchup(d, a):
     pool = d["pool"]
     try:
@@ -2373,7 +2378,7 @@ def cmd_matchup(d, a):
         rr = rosters[rid]
         act = [(p, pos_of(pool, p)) for p in rr["players"] if p not in (rr.get("reserve") or [])]
         v = {p: d["vals"].get(p, (0, 0))[0] for p, _ in act}
-        pm = {p: play_map(games_of(d, p, wg), status(pool, p), d["today"], p) for p, _ in act}
+        pm = {p: play_chances(d, p, wg) for p, _ in act}
         e = {p: wait_value(fpg_of(d, p), [pm[p][day] for day in left if day in pm[p]]) for p, _ in act}
         return sum(v[p] for p in best_lineup(act, v).values()), sum(e[p] for p in best_lineup(act, e).values())
 
@@ -3526,6 +3531,9 @@ def test_advisor_scenarios():
     w = week_context(scenario)
     assert 'b' in w['games'] and w['games']['b'][datetime.date(2026, 10, 20)] == 0
     assert w['games']['b'][datetime.date(2026, 10, 22)] == .75 and w['fpg']['b'] == 30
+    # matchup's strength uses the same return chances (Codex P2 on PR #32: it counted him healthy all week).
+    pc = play_chances(scenario, 'b', week_games(scenario['sched'], scenario['week']))
+    assert pc[datetime.date(2026, 10, 20)] == 0 and pc[datetime.date(2026, 10, 22)] == .75, pc
     assert d['rosters'][0]['reserve'] == ['b'] and d['pool']['b']['injury_status'] == 'Out'
     with patch(__name__ + '.box_scores', return_value={'b': {datetime.date(2026, 10, 20): 100}}), \
             contextlib.redirect_stdout(io.StringIO()):
