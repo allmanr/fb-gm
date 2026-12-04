@@ -976,8 +976,6 @@ def pooled_week(pos, fpg, games, days, arms, n=POOLED_DRAWS, seed=2026, slots=SL
         return out
 
     fits = functools.lru_cache(None)(lambda team, open_: len(draft.fill_slots(open_, [(p, pos[p]) for p in team])) == len(team))
-    later = {day: tuple(tuple((fpg[p], games[p][e]) for p, e2 in sorted(rolls) if e2 == e) for e in days if e > day)
-             for day in days}
 
     @functools.lru_cache(None)
     def util_after(opts_by_window, rest, floor=0.0):
@@ -1011,12 +1009,15 @@ def pooled_week(pos, fpg, games, days, arms, n=POOLED_DRAWS, seed=2026, slots=SL
         score's gain is the score minus C; with policy's floor on, one with no game this window gains at least THETA x
         what it adds as a floor under the slot's waiting value (it can still be replaced later)."""
         theta, floor, by_util = policy
-        c, cands = theta * _stop_value(later[day]), []
+        pins = {p: i for (p, e), i in live.items() if e == day}  # in progress: their slots are taken
+        open_ = tuple(x for i, x in enumerate(slots) if i not in pins.values())
+        # C, an open slot's waiting value, from the later rolls that fit beside the locked players (held scores can make
+        # way; review of #36: an ineligible roll inflated C).
+        after = slot_later(day, frozenset(locked), open_)
+        c, cands = theta * _stop_value(after), []
         # by_util: every option is valued on the matchup objective over leaving its slot open (optimal stopping over
         # the later windows), the rest of the team at banked + held + C per other open slot: exact for one open slot.
         open_n, banked = max(0, len(slots) - len(locked) - len(held)), sum(locked.values()) + sum(held.values())
-        pins = {p: i for (p, e), i in live.items() if e == day}  # in progress: their slots are taken
-        open_ = tuple(x for i, x in enumerate(slots) if i not in pins.values())
         for p in sorted(set(held) | {p for p, e in rolls if e == day}):
             if p in locked:
                 continue
@@ -1034,7 +1035,7 @@ def pooled_week(pos, fpg, games, days, arms, n=POOLED_DRAWS, seed=2026, slots=SL
                     h = held[p]
                     keep = h - c
                     if floor and (p, day) not in sched:
-                        keep = max(keep, theta * (_stop_value(later[day], h) - _stop_value(later[day])))
+                        keep = max(keep, theta * (_stop_value(after, h) - _stop_value(after)))
             cands.append((roll, p, True) if roll is not None and (keep is None or roll > keep) else (keep, p, False))
         team, out = frozenset(locked), [(p, True) for p in sorted(pins)]
         for _, p, is_roll in sorted(cands, key=lambda x: (-x[0], x[1])):
