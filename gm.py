@@ -925,6 +925,172 @@ def joint_locks(feeds, prices, reach):
     return best[1]
 
 
+# ---------- pooled week: every slot re-chosen every day ----------
+# The lane model above gives each starter one slot for the week, with bench players feeding it. Sleeper doesn't:
+# every day any player, locked or not, can sit in any slot he's eligible for (a locked score moves with him), and an
+# unlocked score stands until its player is benched or plays again. So a score need not be locked before its player's
+# next tip, unless his slot is wanted for someone else that day. pooled_week simulates the rest of the week that way;
+# lock decisions compare its arms on the same draws. Regression: Dec 2 2026 locked Jones's 39.5 two days before his
+# next game. Held, it could have been dropped for Allen's or Harden's Thursday roll after Wednesday's results.
+# ponytail: the daily policy is greedy by each player's gain over an open slot's value of waiting C (exact for one day:
+# player sets that fit the slots form a matroid). C after day d is THETA x the best-roller-each-day stopping value of
+# the later days, best THETA per arm on the draws; no explicit lookahead to later days' crowding.
+THETAS = (0.4, 0.55, 0.7, 0.85, 1.0)
+POOLED_DRAWS = 600
+
+
+def pooled_week(pos, fpg, games, days, arms, n=POOLED_DRAWS, seed=2026):
+    """Rest of the week with the lineup re-chosen each day. arms: [(locked {pid: score}, held {pid: score})]; locked
+    players always start; a held (unlocked, standing) score counts at the week's end if its player is still in the
+    lineup and hasn't played again, and is locked only on a day he plays and is kept over a roll.
+    games: {pid: {day: play chance}} for games still to come. -> per arm (mean, variance, theta, day-one lineup)."""
+    rng = random.Random(seed)
+    rolls = {(p, day) for day in days for p, g in games.items() if g.get(day, 0) > 0 and fpg.get(p, 0) > 0}
+    sample = {}
+    for p, day in sorted(rolls, key=lambda r: (r[1], r[0])):  # common draws: every arm and theta sees the same games
+        xs, q = draws(fpg[p]), games[p][day]
+        sample[p, day] = [xs[rng.randrange(len(xs))] if rng.random() < q else None for _ in range(n)]
+    fits = functools.lru_cache(None)(lambda team: len(draft.fill_slots(SLOTS, [(p, pos[p]) for p in team])) == len(team))
+    after = {day: stop_value([[(fpg[p], games[p][e]) for p, e2 in rolls if e2 == e] for e in days if e > day]) for day in days}
+
+    @functools.lru_cache(None)
+    def roll_gain(p, day, c):
+        q, xs = games[p][day], draws(fpg[p])
+        return q * sum(max(x, c) for x in xs) / len(xs) + (1 - q) * c - c
+
+    def lineup(locked, held, day, theta):
+        """The day's lineup: locked players, then candidates by gain while they still fit -> [(pid, roll?)]."""
+        c, cands = theta * after[day], []
+        for p in sorted(set(held) | {p for p, e in rolls if e == day}):
+            if p in locked:
+                continue
+            roll = roll_gain(p, day, c) if (p, day) in rolls else None
+            keep = held[p] - c if p in held else None
+            cands.append((roll, p, True) if roll is not None and (keep is None or roll > keep) else (keep, p, False))
+        team, out = frozenset(locked), []
+        for _, p, is_roll in sorted(cands, key=lambda x: (-x[0], x[1])):
+            if fits(team | {p}):
+                team, out = team | {p}, out + [(p, is_roll)]
+        return out
+
+    results = []
+    for locked0, held0 in arms:
+        best = None
+        for k in THETAS:
+            totals = []
+            for s in range(n):
+                locked, held = dict(locked0), dict(held0)
+                for day in days:
+                    kept = {}
+                    for p, is_roll in lineup(locked, held, day, k):
+                        if not is_roll:
+                            if (p, day) in rolls:
+                                locked[p] = held[p]  # he plays tonight: lock to keep the score
+                            else:
+                                kept[p] = held[p]
+                        elif sample[p, day][s] is not None:
+                            kept[p] = sample[p, day][s]  # a DNP leaves nothing (as stop_value)
+                    held = kept
+                totals.append(sum(locked.values()) + sum(held.values()))
+            m = sum(totals) / n
+            if best is None or m > best[0] + 1e-9:
+                best = (m, sum((x - m) ** 2 for x in totals) / n, k, totals)
+        results.append(best[:3] + (lineup(locked0, held0, days[0], best[2]) if days else [], best[3]))
+    return results
+
+
+def pooled_state(d, w, standing, spent=None):
+    """pooled_week inputs from week context w: games still to come (a held score's game and earlier spent) and our
+    recorded lock scores. standing: {pid: unlocked score on the board now}. spent: {pid: last scored day}."""
+    games = {p: {day: q for day, q in g.items() if day in w["left"] and day > (spent or {}).get(p, datetime.date.min)}
+             for p, g in w["games"].items()}
+    for p, x in standing.items():
+        games[p] = {day: q for day, q in games.get(p, {}).items() if not (day == w["today"] and final(day, d["pool"].get(p, {}).get("team")))}
+    locks = saved_locks(d)
+    locked = {p: (d.get("lock_scores") or locks).get(p, 0.0) for p in d.get("locked") or [] if p in w["games"]}
+    return games, locked
+
+
+def pooled_call(d, w, pid, score, standing, spent, mc=None):
+    """Lock or hold pid's score, on the pooled week. A score whose player plays again today (or the next game day,
+    before which nothing else is decided) must be decided now: lock vs release (bench or roll him; his score goes).
+    Otherwise holding it unlocked keeps both options, so the call is HOLD until that tip.
+    -> (verdict, lines to print)."""
+    games, locked = pooled_state(d, w, {**standing, pid: score}, spent)
+    games = {p: g for p, g in games.items() if p not in locked and w["fpg"].get(p, 0) > 0}  # locked: no decisions left
+    days = [day for day in w["left"] if any(g.get(day, 0) > 0 for g in games.values())]
+    if not days:
+        return "LOCK", ["  pooled week: no games left; his score stands either way."]
+    held = {p: x for p, x in {**standing, pid: score}.items() if p not in locked}
+    rest = {p: x for p, x in held.items() if p != pid}
+    arms = pooled_week(w["pos"], w["fpg"], games, days, [({**locked, pid: score}, rest), (locked, held), (locked, rest)])
+    (lm, lv, _, _, lt), (hm, hv, _, day1, ht), (rm, rv, _, _, rt) = arms
+    nxt = min(games.get(pid, {}), default=None)
+    now = nxt is not None and nxt == days[0]
+    win = (lambda m, v: sum(x for x in win_parts((m, v), mc["opp"], mc["others"]) if x is not None)) if mc else None
+    # The matchup objective decides unless within WIN_EPS of a tie; then points (as win_line).
+    pick = lambda a, b: win(*a) > win(*b) if mc and abs(win(*a) - win(*b)) > WIN_EPS else a[0] >= b[0]
+    name = short(d["pool"], pid)
+    odds = (lambda m, v: " (" + odds_text(dict(zip(("h2h", "med"), win_parts((m, v), mc["opp"], mc["others"])))) + ")") if mc else (lambda m, v: "")
+    lines = [f"  pooled week ({POOLED_DRAWS} draws; every slot re-chosen daily, locked players movable): lock {score:.1f} now → "
+             f"{lm:.1f}{odds(lm, lv)}; hold unlocked → {hm:.1f}{odds(hm, hv)}; give it up now → {rm:.1f}{odds(rm, rv)}"]
+    if now:
+        verdict = "LOCK" if pick((lm, lv), (rm, rv)) else "RELEASE"
+        lines.append(f"  DECISION: {verdict} {name} {score:.1f} before his {nxt:%a} tip" + (
+            "" if verdict == "LOCK" else " (bench or play him; the slot is worth more open)") + f" ({lm - rm:+.1f} FP for locking).")
+    elif rm >= hm - 0.1 and rm > lm + 0.1:
+        verdict = "RELEASE"
+        lines.append(f"  DECISION: don't lock {name} {score:.1f}: the plan uses his slot for others before his "
+                     + (f"{nxt:%a} tip" if nxt else "week's end") + f"; keep him in the lineup only while his slot is idle "
+                     f"({lm - rm:+.1f} FP for locking now).")
+    elif hm - lm < 0.1:
+        verdict = "LOCK"
+        lines.append(f"  DECISION: LOCK {name} {score:.1f} now or hold it: the same value ({lm - hm:+.1f} FP), and locking "
+                     "leaves one less decision.")
+    else:
+        verdict = "HOLD"
+        lines.append(f"  DECISION: HOLD {name} {score:.1f} unlocked and in the lineup (any slot he fits); decide before his "
+                     + (f"{nxt:%a} tip" if nxt else "benching") + f". Locking now gives up the option: {lm - hm:+.1f} FP.")
+    if day1:
+        team = dict(draft.fill_slots(SLOTS, [(p, w["pos"][p]) for p in list(locked) + [p for p, _ in day1]]))
+        lines.append(f"  {days[0]:%a} lineup in this plan: " + ", ".join(
+            f"{SLOTS[i]} {short(d['pool'], p)}" + ("" if p in locked else " (roll)" if dict(day1).get(p) else " (hold)")
+            for i, p in sorted(team.items())))
+    return verdict, lines
+
+
+def pooled_plan(d, w):
+    """week's next lineup on the pooled week: locked players placed anywhere they fit, standing scores held or dropped,
+    the day's games rolled where they beat an open slot's value of waiting."""
+    if not w["left"] or not d.get("league"):
+        return
+    try:
+        box = box_scores(d)
+    except (OSError, ValueError) as e:
+        return print(f"NOTE: pooled lineup unavailable (box scores: {e}).")
+    pool, standing, spent = d["pool"], {}, {}
+    for p in w["r"].get("starters") or []:
+        team = pool.get(p, {}).get("team")
+        last = max((day for day in w["games"].get(p, {}) if day < d["today"] or tipped(day, team)), default=None)
+        if p not in (d.get("locked") or []) and last in box.get(p, {}) and completed_or_replay(d, last, team):
+            standing[p], spent[p] = box[p][last], last
+    games, locked = pooled_state(d, w, standing, spent)
+    games = {p: g for p, g in games.items() if p not in locked and w["fpg"].get(p, 0) > 0}
+    days = [day for day in w["left"] if any(g.get(day, 0) > 0 for g in games.values())]
+    if not days:
+        return
+    held = {p: x for p, x in standing.items() if p not in locked}
+    (m, v, _, day1, _), = pooled_week(w["pos"], w["fpg"], games, days, [(locked, held)])
+    team = draft.fill_slots(SLOTS, [(p, w["pos"][p]) for p in list(locked) + [p for p, _ in day1]])
+    roll = dict(day1)
+    print(f"Pooled plan ({POOLED_DRAWS} draws; slots re-chosen daily, locked players movable): expected {m:.1f}±{math.sqrt(v):.0f}. "
+          f"{days[0]:%a} lineup: " + ", ".join(f"{SLOTS[i]} {short(pool, p)}" + ("" if p in locked else " (plays)" if roll.get(p)
+                                                                                 else f" (holds {held[p]:.1f})")
+                                              for i, p in sorted(team.items()))
+          + ("; benched with a score: " + ", ".join(f"{short(pool, p)} {x:.1f}" for p, x in held.items() if p not in team.values())
+             if any(p not in team.values() for p in held) else ""))
+
+
 def game_fp(stats):
     s = dict(stats)
     s.setdefault("ftmi", s.get("fta", 0) - s.get("ftm", 0))
@@ -1017,7 +1183,7 @@ def week_context(d, sleeper_base=False, rid=MY_ROSTER):
             exp[p] = max(exp[p], x)
     sleeper = {i: p for i, p in enumerate(r.get("starters") or []) if p in active}
     locked = set(d.get("locked") or []) & set(active)  # pids, from locked_pids
-    base = {i: p for i, p in sleeper.items() if p in locked}  # a locked player stays in his slot; the rest is re-optimized
+    base = {i: p for i, p in sleeper.items() if p in locked}  # start from Sleeper's slots for locked players; the swap search below may move them
     free = [i for i in range(len(SLOTS)) if i not in base]
     fit = best_lineup([(p, pos_of(pool, p)) for p in active if p not in locked], exp, [SLOTS[i] for i in free])
     base.update({free[j]: p for j, p in fit.items()})
@@ -1025,15 +1191,46 @@ def week_context(d, sleeper_base=False, rid=MY_ROSTER):
     gain = sum(exp[p] for p in base.values()) - sum(exp[p] for p in sleeper.values())
     if gain < 2.0 or sleeper_base:  # within noise: keep Sleeper's slots so the plan matches the app
         base = sleeper
-    blocked = {i for i, p in base.items() if p in locked}  # a locked player keeps his slot all week
-    starters = set(base.values())
-    bench = sorted((p for p in active if p not in starters and p not in locked), key=lambda p: -fpg[p])
-    gone = {(p, day) for p in bench for day in left if day in games[p] and tipped(day, pool.get(p, {}).get("team"))}
     pos = {p: pos_of(pool, p) for p in active}
     standing = d.get("standing") or {}  # lock's team comparison: posted scores feeds must beat
-    plan = rotation(SLOTS, base, bench, games, left, pos, fpg, blocked, gone, {i: standing[p] for i, p in base.items() if p in standing})
     tips = {(p, day): CLOCK["tips"].get((day, pool.get(p, {}).get("team"))) for p in active for day in games[p]}
-    extra = reuse(SLOTS, base, bench, games, left, pos, fpg, plan, tips, blocked, gone)
+
+    def planned(base):
+        """Rotation and reuse plan for a base lineup; a locked player's slot takes no feeds (his score moves with him)."""
+        blocked = {i for i, p in base.items() if p in locked}
+        bench = sorted((p for p in active if p not in base.values() and p not in locked), key=lambda p: -fpg[p])
+        gone = {(p, day) for p in bench for day in left if day in games[p] and tipped(day, pool.get(p, {}).get("team"))}
+        floor = {i: standing[p] for i, p in base.items() if p in standing}
+        plan = rotation(SLOTS, base, bench, games, left, pos, fpg, blocked, gone, floor)
+        extra = reuse(SLOTS, base, bench, games, left, pos, fpg, plan, tips, blocked, gone)
+        value = sum(max(floor.get(i, 0.0), stop_value(slot_days(
+            left, base.get(i), {day: plan[day][i] for day in left if i in plan[day]}, games, fpg,
+            {day: extra[day][i] for day in left if i in extra[day]}))) for i in range(len(SLOTS)) if i not in blocked)
+        return dict(base=base, blocked=blocked, bench=bench, tipped=gone, plan=plan, extra=extra, value=value)
+
+    cur = planned(base)
+    # Which slot each starter holds decides which slots the bench can feed: a locked player moves freely between
+    # slots he's eligible for (Sleeper keeps his score), so a lock at G can move to F and open G to guard feeds
+    # (regression: Dec 2 2026, locked Avdija at G shut Allen's 56.0 out of every slot). Hill-climb on slot swaps,
+    # locked players included, while one gains at least MOVE_COST for the team.
+    # ponytail: weekly slots and pairwise swaps; per-day reshuffles of starters aren't modeled. Sleeper's lineup
+    # (sleeper_base) is judged as it stands.
+    fits = lambda p, i: p is None or draft.SLOT_ELIGIBLE[SLOTS[i]] & set(pos[p])
+    while left and not sleeper_base:
+        best = None
+        for i, j in itertools.combinations(range(len(SLOTS)), 2):
+            p, q = base.get(i), base.get(j)
+            if p == q or not (fits(p, j) and fits(q, i)):
+                continue
+            b = {k: x for k, x in base.items() if k not in (i, j)}
+            b.update({k: x for k, x in ((j, p), (i, q)) if x is not None})
+            c = planned(b)
+            if c["value"] >= max(cur["value"] + MOVE_COST, best["value"] if best else 0.0) + 1e-9:
+                best = c
+        if best is None:
+            break
+        gain, base, cur = gain + best["value"] - cur["value"], best["base"], best
+    blocked, bench, gone, plan, extra = (cur[k] for k in ("blocked", "bench", "tipped", "plan", "extra"))
     return dict(blocked=blocked, tipped=gone, gain=gain, r=r, wg=wg, days=days, left=left, games=games, fpg=fpg, exp=exp, base=base, bench=bench, plan=plan,
                 extra=extra,
                 today=d["today"], statuses={p: status(pool, p) for p in active},
@@ -1150,6 +1347,7 @@ def cmd_week(d, a):
         n = len([day for day in w["left"] if plays(s, day, games, fpg)])
         if n <= 1:
             flags.append(f"{SLOTS[i]} {short(pool, s)} has {n} game left" + (": no lock choice" if n == 1 else ": slot scores 0 unless fed"))
+    pooled_plan(d, w)
     if tonight:
         print(f"Lock lines for {w['left'][0].strftime(DAY)}'s games (lock if the score reaches it, before the slot's next tip; \"X in\": the plan moves X into it): "
               + "; ".join(tonight))
@@ -1172,7 +1370,7 @@ def cmd_week(d, a):
               "today. Record locks with ./gm.py lock \"<player>\" <score> --commit.")
     if not w["blocked"]:
         print("No slot locked yet. After you lock in Sleeper, record it: ./gm.py lock \"<player>\" <score> --commit "
-              "(a locked player keeps his slot and can't feed).")
+              "(a locked player can't feed; week may move him to another slot he's eligible for, and his score moves with him).")
     elif a.locked is None:
         print(("Locked in this scenario (includes assumptions): " if d.get('scenario') else
                "Locked this week (recorded with lock --commit; --locked overrides): ")
@@ -1230,7 +1428,7 @@ def lock_slot(d, pid, anchor, game_day):
             i, how = next((i for i, p in w["base"].items() if p == anchor), None), ""
             if i is None and sleeper.index(anchor) in w["base"]:  # base benches him: his score feeds his Sleeper slot (pending_locks' feed)
                 i = sleeper.index(anchor)
-        if i is not None and (anchor is None or sleeper.index(anchor) == i):
+        if i is not None:  # a starter week moves to another slot is judged there: his score moves with him
             break
     if i is None:
         return None
@@ -1566,14 +1764,14 @@ def cmd_lock(d, a):
         except (OSError, ValueError) as e:
             box = None
             print(f"  NOTE: box scores unavailable ({e}); whole-team comparison withheld (it needs other starters' scores).")
-        standing = {}
+        standing, spent = {}, {pid: game}
         for p in starters if box is not None else []:
             team = pool.get(p, {}).get("team")
             # His latest tipped game: a DNP voids the score before it, and one still in progress has no standing score.
             last = max((day for day in games_of(d, p, wg) if day < d["today"] or tipped(day, team)), default=None)
             if (p != pid and p not in d["locked"] and last in box.get(p, {}) and completed_or_replay(d, last, team)
                     and observed_start(d, r["roster_id"], p, last) is not False):
-                standing[p] = box[p][last]
+                standing[p], spent[p] = box[p][last], last
 
         # Standing scores floor their slots in the rotation plan (feeds go where they beat them) and in slot_states.
         # With no game left of his own, waiting leaves his score standing like the others' (a later feed can still beat it).
@@ -1584,8 +1782,10 @@ def cmd_lock(d, a):
             # Either arm may keep Sleeper's lineup (week's base can bench a finished starter, dropping his standing score).
             lock_t = max(team_score(dl, MY_ROSTER, standing, sb)[0] for sb in (False, True))
             wait_t = max(team_score(dw, MY_ROSTER, mine, sb)[0] for sb in (False, True))
-            print(f"  whole team (EV, week's plan replanned): lock {a.score:.1f} → {lock_t:.1f}; wait → {wait_t:.1f} "
-                  f"({lock_t - wait_t:+.1f} for locking)")
+            print(f"  lane model, whole team (EV, one slot per starter all week): lock {a.score:.1f} → {lock_t:.1f}; "
+                  f"wait → {wait_t:.1f} ({lock_t - wait_t:+.1f} for locking)")
+            for line in pooled_call(d, slot[4], pid, a.score, standing, spent, mc)[1]:
+                print(line)
     if mc:
         _, lock_odds, wait_odds = win_line(mc, slot[5], (slot[0], max(0.0, slot[6] - slot[0] ** 2)))
         print(f"  matchup odds: lock {a.score:.1f} → {odds_text(lock_odds(a.score))}; wait → {odds_text(wait_odds)}"
@@ -1655,7 +1855,7 @@ def eligible_reported(d, ms):
         return {}
     reported, records = {}, saved_locks(d)
     for m in ms:
-        # A locked player can't leave his starting slot, so a recorded one on the bench disproves the record.
+        # A locked player can't leave the starting lineup, so a recorded one on the bench disproves the record.
         for pid in set(records) & set(m.get("players") or []) - set(m.get("starters") or []):
             print(f"WARN: {short(d['pool'], pid)}'s recorded lock {records[pid]:.1f} is contradicted: he's off the starting "
                   f"slots. Undo it: ./gm.py lock \"{short(d['pool'], pid)}\" --uncommit")
@@ -1775,6 +1975,13 @@ def pending_locks(d, r, wg, a=None):
                                       " (today: confirm final)" if row["day"] == d["today"] else "")
                 + (" (start before tip unobserved: confirm he started it)" if row["unseen"] else ""))
         w = ws[row["sb"]]
+
+        def pooled(pid=pid, score=score):
+            """The deciding call: the pooled week, every slot re-chosen daily (the lane lines above are one slot each)."""
+            held = {x["pid"]: x["score"] for x in rows if x["pid"] != pid}
+            for line in pooled_call(d, ws[0], pid, score, held, {x["pid"]: x["day"] for x in rows}, mc)[1]:
+                print("      " + line.strip())
+
         if i in calls:
             choice, lanes, reach, prices = calls[i]
             if i in choice.values() and i not in choice:  # another bench score's lock closes this slot
@@ -1783,6 +1990,7 @@ def pending_locks(d, r, wg, a=None):
                       f"{SLOTS[f]} closes this slot; see that call){tail}")
                 continue
             print(f"  {SLOTS[i]:<5}" + feed_call(pool, w0, row, choice, lanes, reach, prices, "slot line" if mc else "slot wait value") + tail)
+            pooled()
             continue
         slot, fills, mline = None, [], None
         if i in w["base"]:
@@ -1793,6 +2001,7 @@ def pending_locks(d, r, wg, a=None):
         print(f"  {SLOTS[i]:<5}" + lock_report(short(pool, pid), score, d["vals"][pid][1], row["plays"], slot, mline)[0] + tail
               + (f" (lock before {tip_text(*due[:2])}" + ("" if due[2] == pid else f"; {short(pool, due[2])} moves in")
                  + ")" if due else ""))
+        pooled()
         if due:
             print(f"        Timing: can hold until {tip_text(*due[:2])}; keep him in his slot and decide before benching.")
         value = (slot[0] if mline is None else mline) if slot else wait_value(d["vals"][pid][1], row["plays"])
@@ -2395,8 +2604,15 @@ def win_line(mc, i, wait):
     return line, lambda x: odds((R + x, VR)), odds((R + wait[0], VR + wait[1]))
 
 
+def pct(x):
+    """A win probability for display: never 0% or 100%. The model's spread isn't calibrated (#5, normal and independent
+    slots, no pace or boom correction), so its tails are overconfident (regression: Dec 3 2026 printed H2H 100% with
+    six opponent slots open)."""
+    return ">99%" if x > 0.99 else "<1%" if x < 0.01 else f"{x:.0%}"
+
+
 def odds_text(o):
-    return ", ".join(f"{label} {o[k]:.0%}" for k, label in (("h2h", "H2H"), ("med", "median")) if o[k] is not None)
+    return ", ".join(f"{label} {pct(o[k])}" for k, label in (("h2h", "H2H"), ("med", "median")) if o[k] is not None)
 
 
 def slot_line(mc, i, value, m2):
@@ -2481,12 +2697,19 @@ def cmd_matchup(d, a):
         p_h2h, p_med = win_odds(scores, MY_ROSTER, opp and opp["roster_id"], d["week"] < d["league"]["settings"]["playoff_week_start"])
         print(f"Win odds (2,000 draws, normal per team; week's slot model with rotation"
               + (", Sleeper lineups as set, reported points as reported by Sleeper" if any(allpts) else ", week's base lineups")
-              + "): " + " | ".join(x for x in (p_h2h is not None and f"H2H {p_h2h:.0%}", p_med is not None and f"beat median {p_med:.0%}") if x))
+              + "): " + " | ".join(x for x in (p_h2h is not None and f"H2H {pct(p_h2h)}", p_med is not None and f"beat median {pct(p_med)}") if x)
+              + " (uncalibrated tails, #5: treat >95% as likely, not certain)")
         print("  Expected locked score (±1 sd): " + ", ".join(
             f"{d['team'][rid]}{'*' if rid == MY_ROSTER else ''} {m:.0f}±{math.sqrt(v):.0f}"
             for rid, (m, v) in sorted(scores.items(), key=lambda kv: -kv[1][0])))
         if opp:
             n_opp = sum(p in recorded for p in opp.get("starters") or [])
+            banked = sum(recorded[p] for p in opp.get("starters") or [] if p in recorded)
+            n_open, need = 9 - n_opp, scores[MY_ROSTER][0] - banked
+            if n_open:
+                print(f"  To pass our expected {scores[MY_ROSTER][0]:.1f}, {d['team'][opp['roster_id']]} needs {need:.1f} from its "
+                      f"{n_open} slots without a recorded lock ({need / n_open:.1f} avg); the model expects "
+                      f"{(scores[opp['roster_id']][0] - banked) / n_open:.1f} avg. Check this against Sleeper's matchup view.")
             print(f"  Opponent locks recorded: {n_opp} of 9. Their unrecorded slots are modeled (an eligible reported score at or above "
                   f"its wait value counts as locked). Record each lock you see in Sleeper's matchup view: "
                   f"./gm.py lock \"<their player>\" <score> --commit. lock and week then set matchup lines from these odds.")
@@ -2923,6 +3146,69 @@ def test_whole_team():
         with contextlib.redirect_stdout(io.StringIO()) as after:
             cmd_lock(d4, args)
     assert all(float(y) > float(x) + 50 for x, y in zip(totals(before.getvalue()), totals(after.getvalue()))), after.getvalue()
+
+
+def test_pct():
+    assert (pct(1.0), pct(0.995), pct(0.5), pct(0.004)) == (">99%", ">99%", "50%", "<1%")
+
+
+def test_slot_moves():
+    """Regression, Dec 2 2026: locked Avdija sat at G and Jones's 39.5 at F, so locking Jones looked free, yet it left
+    no guard slot for the bench (Allen's 56.0 sat out). A locked player moves to any slot he's eligible for with his
+    score, so week moves him to F and opens G, and lock prices Jones's 39.5 against that open slot."""
+    from unittest.mock import patch
+    d = lock_fixture()
+    tue, wed, thu = d["today"], d["today"] + datetime.timedelta(1), d["today"] + datetime.timedelta(2)
+    d["today"], d["league"] = wed, {"season": "2026"}
+    d["pool"]["s2"]["fantasy_positions"] = ["SG", "SF", "PF"]  # "Avdija", locked at G
+    d["pool"]["s5"]["fantasy_positions"] = ["PG", "SG", "SF"]  # "Jones" at F: 39.5 Tuesday, no game left
+    d["sched"] = [g for g in d["sched"] if g["home"]["team"] != "Ts5" or g["date"] == tue.isoformat()]
+    d["sched"].append({"week": 1, "date": thu.isoformat(), "home": {"team": "Th"}, "away": {"team": "Zh"}})
+    d["pool"]["h"], d["vals"]["h"] = {"full_name": "H", "team": "Th", "fantasy_positions": ["PG"]}, (10.0, 45.0)
+    d["rosters"][0]["players"] = [p for p in d["rosters"][0]["players"] if p != "b"] + ["h"]
+    d["locked"] = ["s2"]
+    w = week_context(dict(d, standing={"s5": 39.5}))  # lock's wait arm: Jones's posted 39.5 stands
+    assert w["base"][5] == "s2" and w["base"][2] == "s5" and w["blocked"] == {5}, w["base"]
+    assert w["plan"][thu] == {2: "h"}, w["plan"]
+    assert week_context(dict(d, standing={"s5": 39.5}), sleeper_base=True)["blocked"] == {2}  # Sleeper's lineup as it stands
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        cmd_week(dict(d, game_overrides={}), argparse.Namespace(locked="S2", play=None, ev=True))
+    assert "move S2 from G to F (for S5)" in out.getvalue() and "move S5 from F to G (for S2)" in out.getvalue(), out.getvalue()
+    args = argparse.Namespace(player="S5", score=39.5, locked="S2", slot_of=None, game=tue, remaining=None, play=None, ev=True)
+    with patch(__name__ + ".box_scores", return_value={"s5": {tue: 39.5}}), contextlib.redirect_stdout(io.StringIO()) as out:
+        cmd_lock(d, args)
+    text = out.getvalue()
+    assert "S5: 39.5 FP → WAIT" in text and "G, then Thu H" in text, text
+    # The pooled week also benches a starter on his game day: H (45 FP/g) takes a daily 40 FP/g starter's slot Thursday,
+    # not Jones's 39.5, so locking it costs nothing there (the lane model can't bench a playing starter for a feed).
+    assert "DECISION: LOCK S5 39.5 now or hold it" in text, text
+    lock_p, hold_p = map(float, re.search(r"lock 39.5 now → ([\d.]+); hold unlocked → ([\d.]+)", text).groups())
+    assert abs(hold_p - lock_p) < 0.1, text
+    lock_t, wait_t = map(float, re.search(r"lock 39.5 → ([\d.]+); wait → ([\d.]+)", text).groups())
+    assert wait_t > lock_t + 1, text  # H's Thursday roll (45 FP/g) in the opened G beats banking 39.5
+
+
+def test_pooled_week():
+    """pooled_week's policy on one open slot is optimal stopping, so it matches stop_value; a held score that beats the
+    rest of the week is kept; locking a score whose slot a better roll needs loses points."""
+    d1 = datetime.date(2026, 10, 20)
+    days = [d1 + datetime.timedelta(k) for k in range(3)]
+    one = {"G": "PG", "F": "SF", "UTIL": "C"}
+    locked = {f"l{k}": 10.0 for k in range(8)}  # locks fill PG..UTIL; the last UTIL stays open
+    pos = {**{f"l{k}": [one.get(slot, slot)] for k, slot in enumerate(SLOTS[:8])}, "x": ["PG"]}
+    fpg, games = {"x": 40.0}, {"x": {day: 0.92 for day in days}}
+    (m, _, _, _, _), = pooled_week(pos, fpg, games, days, [(locked, {})], n=4000)
+    exact = stop_value([[(40.0, 0.92)]] * 3) + 80.0
+    assert abs(m - exact) < 0.8, (m, exact)
+    # A held 70 with two 40 FP/g games left is kept (locked if he plays again), never rolled away.
+    (m, _, _, _, _), = pooled_week(pos, fpg, {"x": {day: 0.92 for day in days[1:]}}, days[1:], [(locked, {"x": 70.0})], n=500)
+    assert abs(m - 150.0) < 1e-9, m
+    # One open slot, a held 30 and a better bench roll tomorrow (C-only y, 50 FP/g): locking the 30 now costs points.
+    pos.update(y=["C"])
+    fpg.update(y=50.0)
+    games = {"y": {days[1]: 0.92}}
+    (lm, *_), (hm, *_) = pooled_week(pos, fpg, games, days[1:], [({**locked, "x": 30.0}, {}), (locked, {"x": 30.0})], n=2000)
+    assert hm > lm + 10, (lm, hm)
 
 
 def week_out(d, play):
@@ -3712,6 +3998,9 @@ def test():
 
 
 def run_tests():
+    test_pct()
+    test_pooled_week()
+    test_slot_moves()
     test_advisor_scenarios()
     test_live_score_safety()
     test_review()
@@ -3834,15 +4123,17 @@ def run_tests():
     d1 = dd["today"]
     dd["sched"] = [g for g in dd["sched"] if (g["home"]["team"], g["date"]) != ("Ts0", (d1 + datetime.timedelta(2)).isoformat())]
     w = week_context(dd)
-    assert w["base"] == {**dict(enumerate(dd["rosters"][0]["starters"])), a_slot: "b"}, w["base"]
+    # Slots are chosen for the bench too (regression: Dec 2 2026, the plan kept every starter in his Sleeper slot, so a
+    # C-only bench player had no slot on the day S0 sits): S0 moves to UTIL so C-only A can feed it Thursday.
+    assert w["base"] == {**dict(enumerate(dd["rosters"][0]["starters"])), 0: "b", a_slot: "s0"}, w["base"]
+    assert w["plan"][d1 + datetime.timedelta(2)] == {a_slot: "a"}, w["plan"]
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         cmd_week(dd, argparse.Namespace(locked=None))
     moves = [x for x in out.getvalue().split("make all of them):\n")[1].split("Rotation plan")[0].splitlines()]
-    assert moves == [f"  start B ({w['exp']['b']:.1f}) at UTIL (for A)"], out.getvalue()
-    want = slot_rest(w, 0, d1)[0]
-    assert f"S0 (PG) ≥ {want:.1f}" in out.getvalue() and lock_slot(dd, "s0", "s0", d1)[0] == want, out.getvalue()
-    assert want < slot_rest(week_context(dd, sleeper_base=True), 0, d1)[0] - 0.5  # the bases really differ for this slot
+    assert moves == [f"  start B ({w['exp']['b']:.1f}) at PG (for S0)", "  move S0 from PG to UTIL (for A)"], out.getvalue()
+    want = slot_rest(w, a_slot, d1)[0]
+    assert f"S0 (UTIL) ≥ {want:.1f}" in out.getvalue() and lock_slot(dd, "s0", "s0", d1)[0] == want, out.getvalue()
     # The last day says its gains assume earlier unlocked scores are below their lock lines (regression: a bench
     # swap for a starter whose Saturday score stood read as a pure gain).
     assert "NOTE: last day" not in out.getvalue(), out.getvalue()
