@@ -980,9 +980,10 @@ def pooled_week(pos, fpg, games, days, arms, n=POOLED_DRAWS, seed=2026, slots=SL
              for day in days}
 
     @functools.lru_cache(None)
-    def util_after(day, rest):
-        """The slot's later windows as optimal stopping on the matchup objective, the rest of the team at rest."""
-        v = util(rest)
+    def util_after(day, rest, floor=0.0):
+        """The slot's later windows as optimal stopping on the matchup objective, holding floor until replaced, the rest
+        of the team at rest."""
+        v = util(rest + floor)
         for opts in reversed(later[day]):
             v = max([v] + [q * sum(max(util(rest + x), v) for x in draws(g)) / len(draws(g)) + (1 - q) * v for g, q in opts])
         return v
@@ -1004,25 +1005,26 @@ def pooled_week(pos, fpg, games, days, arms, n=POOLED_DRAWS, seed=2026, slots=SL
         what it adds as a floor under the slot's waiting value (it can still be replaced later)."""
         theta, floor, by_util = policy
         c, cands = theta * _stop_value(later[day]), []
-        # The team's total if every open slot ends at its waiting value: what a lock or a roll moves the matchup from.
-        base = sum(locked.values()) + c * max(0, len(slots) - len(locked) - len(held))
+        # by_util: every option is valued on the matchup objective over leaving its slot open (optimal stopping over
+        # the later windows), the rest of the team at banked + held + C per other open slot: exact for one open slot.
+        open_n, banked = max(0, len(slots) - len(locked) - len(held)), sum(locked.values()) + sum(held.values())
         for p in sorted(set(held) | {p for p, e in rolls if e == day}):
             if p in locked:
                 continue
-            roll = roll_gain(p, day, c) if (p, day) in rolls else None
-            keep = None
-            if p in held:
-                h = held[p]
-                keep = h - c
-                if floor and (p, day) not in sched:
-                    keep = max(keep, theta * (_stop_value(later[day], h) - _stop_value(later[day])))
-            if by_util and roll is not None and keep is not None and (p, day) in sched:
-                # Lock or roll by the matchup objective: bank h, or take his game (then the slot's waiting value).
-                rest = base + sum(x for q, x in held.items() if q != p)
-                if util(rest + held[p]) >= roll_util(p, day, round(rest, 1)):
-                    roll = None
-                else:
-                    keep = None
+            if by_util:
+                h = held.get(p)
+                rest = round(banked + c * (open_n - 1) if h is None else banked - h + c * open_n, 1)
+                empty = util_after(day, rest)
+                roll = roll_util(p, day, rest) - empty if (p, day) in rolls else None
+                keep = None if h is None else (util(rest + h) if (p, day) in sched else util_after(day, rest, h)) - empty
+            else:
+                roll = roll_gain(p, day, c) if (p, day) in rolls else None
+                keep = None
+                if p in held:
+                    h = held[p]
+                    keep = h - c
+                    if floor and (p, day) not in sched:
+                        keep = max(keep, theta * (_stop_value(later[day], h) - _stop_value(later[day])))
             cands.append((roll, p, True) if roll is not None and (keep is None or roll > keep) else (keep, p, False))
         pins = {p: i for (p, e), i in live.items() if e == day}  # in progress: their slots are taken
         open_ = tuple(x for i, x in enumerate(slots) if i not in pins.values())
@@ -3473,7 +3475,8 @@ def test_pooled_review():
             assert pooled_call(d, w, "a", 50.0, {}, {"a": prev})[1] == ["  pooled week: no games left; his score stands either way."]
         # An underdog chases: banking 55 can't pass the opponent's 150, a 50 FP/g roll can.
         d, w = setup(8, {"a": 40.0, "b": 50.0}, {"a": {}, "b": {tom: 0.92}})
-        assert pooled_call(d, w, "a", 55.0, {}, {"a": prev}, {"opp": (150.0, 0.0), "others": None})[0] == "RELEASE"
+        v, lines, _ = pooled_call(d, w, "a", 55.0, {}, {"a": prev}, {"opp": (150.0, 0.0), "others": None})
+        assert v in ("HOLD", "RELEASE") and "C b (plays)" in lines[-1], lines  # never banks the 55; b's roll takes the slot
         # Two held 30s that play today and two open slots, C-only 50 FP/g c tomorrow: each alone is a LOCK, both shut c out.
         d, w = setup(7, {"a": 20.0, "b": 20.0, "c": 50.0}, {"a": {day: 0.92}, "b": {day: 0.92}, "c": {tom: 0.92}})
         held, spent = {"a": 30.0, "b": 30.0}, {"a": prev, "b": prev}
@@ -3511,7 +3514,7 @@ def test_pooled_review():
         with patch(__name__ + ".box_scores", return_value={"a": {prev: 55.0}}), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             pooled_plan(d, w, mc)
-        assert "don't lock a 55.0" in out.getvalue() and "lock his 55.0" not in out.getvalue(), out.getvalue()
+        assert "LOCK a 55.0" not in out.getvalue() and "lock his 55.0" not in out.getvalue() and "C b (plays)" in out.getvalue(), out.getvalue()
         # ... and a score week saw earned on the bench is no standing score.
         with patch(__name__ + ".box_scores", return_value={"a": {prev: 55.0}}), patch(__name__ + ".observed_start", return_value=False), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
