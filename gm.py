@@ -980,24 +980,31 @@ def pooled_week(pos, fpg, games, days, arms, n=POOLED_DRAWS, seed=2026, slots=SL
              for day in days}
 
     @functools.lru_cache(None)
-    def util_after(day, rest, floor=0.0):
-        """The slot's later windows as optimal stopping on the matchup objective, holding floor until replaced, the rest
-        of the team at rest."""
+    def util_after(opts_by_window, rest, floor=0.0):
+        """The slot's later windows (options per window) as optimal stopping on the matchup objective, holding floor
+        until replaced, the rest of the team at rest."""
         v = util(rest + floor)
-        for opts in reversed(later[day]):
+        for opts in reversed(opts_by_window):
             v = max([v] + [q * sum(max(util(rest + x), v) for x in draws(g)) / len(draws(g)) + (1 - q) * v for g, q in opts])
         return v
 
     @functools.lru_cache(None)
-    def roll_util(p, day, rest):
+    def roll_util(p, day, after_opts, rest):
         """The matchup objective of rolling p's game now, then the slot's later windows, the rest of the team at rest."""
-        q, xs, v = games[p][day], draws(fpg[p]), util_after(day, rest)
+        q, xs, v = games[p][day], draws(fpg[p]), util_after(after_opts, rest)
         return q * sum(max(util(rest + x), v) for x in xs) / len(xs) + (1 - q) * v
 
     @functools.lru_cache(None)
     def roll_gain(p, day, c):
         q, xs = games[p][day], draws(fpg[p])
         return q * sum(max(x, c) for x in xs) / len(xs) + (1 - q) * c - c
+
+    @functools.lru_cache(None)
+    def slot_later(day, others, open_):
+        """The later windows' rollers who fit beside others (the rest of the lineup), as stop_value options: the
+        continuation of the one slot others leave open (review of #36: a C-only roll can't refill PG)."""
+        return tuple(tuple((fpg[r], games[r][e]) for r, e2 in sorted(rolls) if e2 == e and r not in others
+                           and fits(others | {r}, open_)) for e in days if e > day)
 
     def lineup(locked, held, day, policy):
         """The window's lineup: locked players, then candidates by gain while they still fit -> [(pid, roll?)]. A held
@@ -1008,15 +1015,18 @@ def pooled_week(pos, fpg, games, days, arms, n=POOLED_DRAWS, seed=2026, slots=SL
         # by_util: every option is valued on the matchup objective over leaving its slot open (optimal stopping over
         # the later windows), the rest of the team at banked + held + C per other open slot: exact for one open slot.
         open_n, banked = max(0, len(slots) - len(locked) - len(held)), sum(locked.values()) + sum(held.values())
+        pins = {p: i for (p, e), i in live.items() if e == day}  # in progress: their slots are taken
+        open_ = tuple(x for i, x in enumerate(slots) if i not in pins.values())
         for p in sorted(set(held) | {p for p, e in rolls if e == day}):
             if p in locked:
                 continue
             if by_util:
                 h = held.get(p)
-                rest = round(banked + c * (open_n - 1) if h is None else banked - h + c * open_n, 1)
-                empty = util_after(day, rest)
-                roll = roll_util(p, day, rest) - empty if (p, day) in rolls else None
-                keep = None if h is None else (util(rest + h) if (p, day) in sched else util_after(day, rest, h)) - empty
+                rest = round(banked + c * (open_n - 1) if h is None else banked - h + c * open_n)  # 1 FP grid: cache hits
+                nxt = slot_later(day, frozenset(locked) | frozenset(q for q in held if q != p), open_)
+                empty = util_after(nxt, rest)
+                roll = roll_util(p, day, nxt, rest) - empty if (p, day) in rolls else None
+                keep = None if h is None else (util(rest + h) if (p, day) in sched else util_after(nxt, rest, round(h))) - empty
             else:
                 roll = roll_gain(p, day, c) if (p, day) in rolls else None
                 keep = None
@@ -1026,8 +1036,6 @@ def pooled_week(pos, fpg, games, days, arms, n=POOLED_DRAWS, seed=2026, slots=SL
                     if floor and (p, day) not in sched:
                         keep = max(keep, theta * (_stop_value(later[day], h) - _stop_value(later[day])))
             cands.append((roll, p, True) if roll is not None and (keep is None or roll > keep) else (keep, p, False))
-        pins = {p: i for (p, e), i in live.items() if e == day}  # in progress: their slots are taken
-        open_ = tuple(x for i, x in enumerate(slots) if i not in pins.values())
         team, out = frozenset(locked), [(p, True) for p in sorted(pins)]
         for _, p, is_roll in sorted(cands, key=lambda x: (-x[0], x[1])):
             if p not in pins and fits(team | {p}, open_):
@@ -1246,8 +1254,11 @@ def pooled_call(d, w, pid, score, standing, spent, mc=None, assumed=None):
 
 
 def matchup_parts(mc):
-    """total -> (P(win H2H), P(beat median)) against mc's opponent and the league's other teams (cached per total)."""
-    return functools.lru_cache(None)(lambda t: win_parts((t, 0.0), mc["opp"], mc["others"])) if mc else None
+    """total -> (P(win H2H), P(beat median)) against mc's opponent and the league's other teams (cached per 0.5 FP)."""
+    if not mc:
+        return None
+    cached = functools.lru_cache(None)(lambda t: win_parts((t, 0.0), mc["opp"], mc["others"]))
+    return lambda t: cached(round(t * 2) / 2)  # a 0.5 FP grid: p_beat_median is slow, and finer moves nothing
 
 
 def pooled_calls(d, w, standing, spent, mc=None):
@@ -3534,6 +3545,14 @@ def test_pooled_review():
         d, w = setup(8, {"a": 80.0}, {"a": {day: 0.92, tom: 0.5}})
         for opp, want in ((155.0, "RELEASE"), (154.0, "LOCK")):
             assert pooled_call(d, w, "a", 75.0, {}, {"a": prev}, {"opp": (opp, 1.0), "others": None})[0] == want, opp
+        # Only PG open, a PG with a 21 and two games, a C-only 80 FP/g game Sunday: he can't refill PG, so it's the same
+        # call as without him (exact: rolling 66%, banking 60% against 100±4).
+        sun = tom + datetime.timedelta(1)
+        d, w = setup(8, {"a": 20.0, "z": 80.0}, {"a": {day: 0.92, tom: 0.92}, "z": {sun: 1.0}}, [day, tom, sun])
+        w["pos"].update(a=["PG"], l0=["SG"], l2=["SG"])
+        for seed in (2026, 2027):
+            with patch(__name__ + ".pooled_week", functools.partial(pooled_week, seed=seed)):
+                assert pooled_call(d, w, "a", 21.0, {}, {"a": prev}, {"opp": (100.0, 16.0), "others": None})[0] == "RELEASE"
         # A verified live or final game has tipped, tip time on file or not.
         with patch.dict(CLOCK, now=datetime.datetime(2026, 12, 5, 6), tips={}, states={(day, "T"): "LIVE"}):
             assert tipped(day, "T") and not tipped(tom, "T")
