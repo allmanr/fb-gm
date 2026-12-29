@@ -47,11 +47,14 @@ Open an agent chat in this folder. In Claude Code the briefs are slash commands;
 |---|---|---|
 | Monday morning, before the first tip | `/week` | Game counts, base lineup, day-by-day bench rotation plan with its expected gain, waiver claims with drops, up to 2 trade ideas with opening offer and walk-away |
 | Each game day, before the first tip (and late at night after games) | `/daily` | Under 15 lines: locks to make now with thresholds, who must be in a starting slot before today's tips, fixes (Out on bench, IR, empty slot) |
+| Before games, checking tonight's thresholds | `./gm.py week --lanes-only` | Live matchup lines, the game grid and the lane rotation plan |
 | After a game, deciding a lock | `./gm.py lock "<player>" <score> [--slot-of "<starter>"]` | `DECISION` (LOCK, HOLD until a deadline, or RELEASE) on the pooled week: every slot re-chosen each tip window, locked players moving with their scores, an unlocked score held until its player plays again. Also the lane-model call for the slot he occupies (matchup and EV lines, win odds), his own wait value, and the threshold table |
 | Monday, after Sunday's games | `/recap <week>` | Result incl. median game, locks reviewed, standings, manager notes, recommendation outcomes |
 | Evaluating a trade offer or looking for one | `./trade.py "<give>" "<get>"`, `./trade.py --suggest` | Both teams' lineup-fit change in V/wk, forced drops, a simulated-rotation check of our bench fit, and whether they'd likely accept (judged by Sleeper rank, how this room drafted) |
 | Monday, from week 2 on (`/week` does it) | `python3 rebuild_board.py --blend --write` | Board re-ranked with actual 2026 results blended into the projections; breakout free agents appear as `IN-SEASON ADD` |
 | Anytime | `./gm.py roster`, `week`, `fa`, `matchup`, `standings`, `changes` | Live facts; see `./gm.py --help` |
+
+`week --lanes-only` skips the pooled simulation. Use `lock` for a posted score's decision and its next-window lineup. A full `week` run repeats pending decisions before projecting the rest of the week.
 
 After you lock a score in Sleeper, record it once: `./gm.py lock "Jarrett Allen" 52 --commit`. From then on `week`, `lock`, `fa` and `matchup` treat his slot as locked at 52 for the rest of the week: no feeds into it, no dropping him, and his 52 counts in the win odds. `./gm.py lock "Jarrett Allen" --uncommit` undoes a mistake. Records reset each week. `--locked "Name,Name"` still overrides them for a one-off what-if. The tools can't see locks in Sleeper, so record each one.
 

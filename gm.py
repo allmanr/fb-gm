@@ -5,6 +5,7 @@ Usage: ./gm.py [--date YYYY-MM-DD] [--refresh] <command>
   roster [team]                 live roster: slot, status, board V/wk and FP/g, games this week
   week [--week N] [--ev]        Mon-Sun game grid, base lineup by expected locked score, bench rotation plan
                                 (with same-night slot reuse when two tips are 3 h+ apart), tonight's lock lines
+  week --lanes-only            same grid, rotation and lock lines without the pooled simulation
   lock [player score] [--game D] [--remaining N] [--play P] [--slot-of STARTER] [--locked A,B] [--ev]
                                 LOCK or WAIT for the slot he occupies (refilled if unlocked); with no
                                 player, pending decisions from this week's box scores. In the live week the
@@ -1580,7 +1581,10 @@ def cmd_week(d, a):
         n = len([day for day in w["left"] if plays(s, day, games, fpg)])
         if n <= 1:
             flags.append(f"{SLOTS[i]} {short(pool, s)} has {n} game left" + (": no lock choice" if n == 1 else ": slot scores 0 unless fed"))
-    pooled_plan(d, w, mc)
+    if getattr(a, "lanes_only", False):
+        print("Lane model only. Use ./gm.py lock for a pooled decision on a posted score.")
+    else:
+        pooled_plan(d, w, mc)
     if tonight:
         print(f"Lock lines for {w['left'][0].strftime(DAY)}'s games (lock if the score reaches it, before the slot's next tip; \"X in\": the plan moves X into it): "
               + "; ".join(tonight))
@@ -3233,6 +3237,23 @@ def test_posted_swap():
     assert line > 40, out.getvalue()
 
 
+def test_week_lanes_only():
+    from unittest.mock import patch
+
+    def run(*flags):
+        with patch.object(sys, "argv", ["gm.py", "week", *flags]), \
+                patch(__name__ + ".load", side_effect=lambda args: lock_fixture()), \
+                patch(__name__ + ".pooled_plan") as pooled, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            main()
+        lines, = [line for line in out.getvalue().splitlines() if line.startswith("Lock lines for ")]
+        return lines, pooled.call_count
+
+    full_lines, full_calls = run()
+    fast_lines, fast_calls = run("--lanes-only")
+    assert fast_lines == full_lines and (full_calls, fast_calls) == (1, 0)
+
+
 def test_whole_team():
     """lock prints the replanned team delta (equal to the slot's own when nothing else moves); week takes --play."""
     from unittest.mock import patch
@@ -4428,6 +4449,7 @@ def test():
 def run_tests():
     test_pct()
     test_pooled_week()
+    test_week_lanes_only()
     test_pooled_review()
     test_slot_moves()
     test_advisor_scenarios()
@@ -4877,6 +4899,7 @@ def main():
     p.add_argument("--week", type=int)
     p.add_argument("--locked", help="comma-separated players already locked this week")
     p.add_argument("--ev", action="store_true", help="EV lock lines (skip the matchup lines)")
+    p.add_argument("--lanes-only", action="store_true", help="show the grid, rotation and lock lines without the pooled simulation")
     p.add_argument("--play", help='comma-separated Name=P: chance each player plays each game from today (as lock --play)')
     sub.add_parser("matchup").add_argument("--week", type=int)
     p = sub.add_parser("lock")
